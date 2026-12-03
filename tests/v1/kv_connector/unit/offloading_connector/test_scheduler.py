@@ -7879,6 +7879,75 @@ def test_sparse_mamba_decode_checkpoint_fences_reuse(reuse_in_store_step):
 
 
 @pytest.mark.cpu_test
+def test_sync_preempt_live_handoff_flushes_on_same_step_block_reuse():
+    """Sync preemption must flush a live handoff before the reusing step writes."""
+    engine = _make_sparse_mamba_offload_engine(async_scheduling=False, num_blocks=120)
+    try:
+        pool = engine.kv_cache_manager.block_pool
+        free_q = pool.free_block_queue
+        victim = Request(
+            "victim",
+            list(range(16)),
+            SamplingParams(max_tokens=32),
+            None,
+            block_hasher=get_request_block_hasher(16, sha256),
+        )
+        engine.add_request(victim)
+        while victim.num_computed_tokens < 32:
+            out = engine.schedule()
+            meta = out.kv_connector_metadata
+            assert isinstance(meta, OffloadingConnectorMetadata)
+            engine.update_from_output(
+                out,
+                _sparse_mamba_runner_output(victim, set(meta.store_jobs)),
+            )
+
+        _, mamba_blocks = engine.kv_cache_manager.get_block_ids(victim.request_id)
+        handoff_block = mamba_blocks[-1]
+        assert handoff_block != 0
+
+        survivor = Request(
+            "prefill",
+            list(range(48)),
+            SamplingParams(max_tokens=1),
+            None,
+            block_hasher=get_request_block_hasher(16, sha256),
+        )
+        engine.add_request(survivor)
+        saved_free = free_q.num_free_blocks
+        free_q.num_free_blocks = 0
+        preempt_out = engine.schedule()
+        free_q.num_free_blocks = saved_free
+
+        assert victim.request_id in preempt_out.preempted_req_ids
+        preempt_meta = preempt_out.kv_connector_metadata
+        assert isinstance(preempt_meta, OffloadingConnectorMetadata)
+        [(checkpoint_job, _checkpoint_store)] = [
+            (job_id, job)
+            for job_id, job in preempt_meta.store_jobs.items()
+            if job.req_id == victim.request_id
+            and isinstance(job.src_spec, GPULoadStoreSpec)
+            and job.src_spec.block_ids.tolist() == [handoff_block]
+        ]
+        assert checkpoint_job not in (preempt_meta.jobs_to_flush or set())
+
+        connector_scheduler = engine.connector.scheduler
+        [checkpoint_key] = connector_scheduler._job_statuses[checkpoint_job].keys
+        connector_scheduler._acquire_step()
+        connector_scheduler._current_batch_write_candidate_block_ids.add(handoff_block)
+        replay_job = connector_scheduler._track_store_job(
+            victim.request_id,
+            [checkpoint_key],
+            trigger=StoreTrigger.ON_HANDOFF,
+            fenced_block_ids=[handoff_block],
+            deferred_fence_block_ids=None,
+        )
+        assert replay_job in connector_scheduler._current_batch_jobs_to_flush
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.cpu_test
 def test_sparse_mamba_decode_checkpoint_reset_flushes_store():
     """A connector reset drains the store after Core has freed the request."""
     engine = _make_sparse_mamba_offload_engine()
