@@ -67,6 +67,8 @@ class OffloadingConnectorWorker:
         self._unsubmitted_store_jobs: list[
             tuple[int, GPULoadStoreSpec, LoadStoreSpec]
         ] = []
+        # Flush ids to wait at bind, after handle_preemptions returns.
+        self._late_flush_job_ids: set[int] = set()
         self._connector_worker_meta = OffloadingWorkerMetadata()
         # Under async_init, report readiness once.
         self._report_ready = self.spec.async_init
@@ -240,34 +242,66 @@ class OffloadingConnectorWorker:
     def handle_preemptions(self, kv_connector_metadata: OffloadingConnectorMetadata):
         assert self.worker is not None
 
-        # Pop jobs_to_flush from store_jobs into _unsubmitted_store_jobs
-        # so the existing submission loop below submits them before wait().
-        if kv_connector_metadata.jobs_to_flush:
-            for job_id in kv_connector_metadata.jobs_to_flush:
-                entry = kv_connector_metadata.store_jobs.pop(job_id, None)
-                if entry is not None:
-                    if not self._is_store_writer:
-                        self._connector_worker_meta.mark_completed(job_id)
-                        continue
-                    assert isinstance(entry.src_spec, GPULoadStoreSpec)
-                    self._unsubmitted_store_jobs.append(
-                        (job_id, entry.src_spec, entry.dst_spec)
-                    )
+        # Early, then late, then background. A FIFO D2H chain would otherwise
+        # make the early wait sit behind deferred stores. Only the early set
+        # is waited here, before the runner zeroes blocks and applies CoW.
+        early, late = self._split_flush_ids(kv_connector_metadata)
+        early_entries = self._dequeue_flush_stores(kv_connector_metadata, early)
+        late_entries = self._dequeue_flush_stores(kv_connector_metadata, late)
+        background = self._unsubmitted_store_jobs
+        self._unsubmitted_store_jobs = []
+        self._submit_store_entries(early_entries)
+        self._submit_store_entries(late_entries)
+        self._submit_store_entries(background)
+        if early:
+            self.worker.wait(early)
+        self._late_flush_job_ids = late
 
-        # Submit deferred stores from previous step (and jobs_to_flush above).
-        self.submit_deferred_stores()
-
-        if kv_connector_metadata.jobs_to_flush:
-            self.worker.wait(kv_connector_metadata.jobs_to_flush)
-
-    def submit_deferred_stores(self) -> None:
+    def wait_for_late_flushes(self) -> None:
+        """Wait flushes whose blocks are first written at bind or in forward."""
+        if not self._late_flush_job_ids:
+            return
         assert self.worker is not None
-        for job_id, src_spec, dst_spec in self._unsubmitted_store_jobs:
-            assert isinstance(src_spec, GPULoadStoreSpec)
+        self.worker.wait(self._late_flush_job_ids)
+        self._late_flush_job_ids = set()
+
+    def _split_flush_ids(
+        self, metadata: OffloadingConnectorMetadata
+    ) -> tuple[set[int], set[int]]:
+        early = metadata.early_jobs_to_flush
+        late = metadata.late_jobs_to_flush
+        if early is None and late is None:
+            return set(metadata.jobs_to_flush or ()), set()
+        return set(early or ()), set(late or ())
+
+    def _dequeue_flush_stores(
+        self, metadata: OffloadingConnectorMetadata, job_ids: set[int]
+    ) -> list[tuple[int, GPULoadStoreSpec, LoadStoreSpec]]:
+        queued: list[tuple[int, GPULoadStoreSpec, LoadStoreSpec]] = []
+        for job_id in job_ids:
+            entry = metadata.store_jobs.pop(job_id, None)
+            if entry is None:
+                continue
+            if not self._is_store_writer:
+                self._connector_worker_meta.mark_completed(job_id)
+                continue
+            assert isinstance(entry.src_spec, GPULoadStoreSpec)
+            queued.append((job_id, entry.src_spec, entry.dst_spec))
+        return queued
+
+    def _submit_store_entries(
+        self, entries: list[tuple[int, GPULoadStoreSpec, LoadStoreSpec]]
+    ) -> None:
+        assert self.worker is not None
+        for job_id, src_spec, dst_spec in entries:
             device_ptrs = resolve_device_pointers(src_spec, self._kv_caches)
             success = self.worker.submit_store(job_id, device_ptrs, dst_spec)
             assert success
-        self._unsubmitted_store_jobs.clear()
+
+    def submit_deferred_stores(self) -> None:
+        entries = self._unsubmitted_store_jobs
+        self._unsubmitted_store_jobs = []
+        self._submit_store_entries(entries)
 
     def submit_loads(self, metadata: OffloadingConnectorMetadata) -> None:
         assert self.worker is not None
@@ -371,6 +405,7 @@ class OffloadingConnectorWorker:
 
     def shutdown(self) -> None:
         self._unsubmitted_store_jobs.clear()
+        self._late_flush_job_ids = set()
         self._load_jobs.clear()
         self._failed_recving.clear()
         self._connector_worker_meta = OffloadingWorkerMetadata()

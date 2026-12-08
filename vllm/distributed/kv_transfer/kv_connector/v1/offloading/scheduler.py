@@ -406,6 +406,9 @@ class OffloadingConnectorScheduler:
         # A scheduled forward, including a same-step sync load, also adds
         # every post-prefix block in its block table, including MTP reservations.
         self._current_batch_write_candidate_block_ids: set[int] = set()
+        # Subset overwritten before bind_connector_metadata: zeroing, CoW,
+        # a sync-load destination, or a scheduled Mamba write/checkpoint.
+        self._current_batch_early_writer_block_ids: set[int] = set()
         # if GPU prefix caching is enabled,
         # Track loaded chunks to avoid redundant loads.
         self._chunks_being_loaded: set[OffloadKey] | None = (
@@ -1277,6 +1280,20 @@ class OffloadingConnectorScheduler:
             position = boundary
         return sources
 
+    def _is_mamba_group(self, group_idx: int) -> bool:
+        group_config = self._group_configs_by_id.get(group_idx)
+        return group_config is not None and issubclass(
+            group_config.manager_cls, MambaManager
+        )
+
+    def _note_write_blocks(self, block_ids: Iterable[int], *, early: bool) -> None:
+        live = {block_id for block_id in block_ids if block_id != 0}
+        if not live:
+            return
+        self._current_batch_write_candidate_block_ids.update(live)
+        if early:
+            self._current_batch_early_writer_block_ids.update(live)
+
     def _num_prefix_blocks(self, group_idx: int, local_prefix_tokens: int) -> int:
         """Return leading blocks covered by a local GPU hit.
 
@@ -1300,10 +1317,9 @@ class OffloadingConnectorScheduler:
                 num_prefix_blocks = self._num_prefix_blocks(
                     group_idx, num_locally_computed_tokens
                 )
-                self._current_batch_write_candidate_block_ids.update(
-                    block.block_id
-                    for block in group_blocks[num_prefix_blocks:]
-                    if block.block_id != 0
+                self._note_write_blocks(
+                    (block.block_id for block in group_blocks[num_prefix_blocks:]),
+                    early=self._is_mamba_group(group_idx),
                 )
             # Core dropped the external hit after the connector committed it.
             # Release whatever the commit took; a no-op if nothing was.
@@ -1411,9 +1427,10 @@ class OffloadingConnectorScheduler:
         )
 
         # Null slots preserve transfer offsets and are excluded from fences.
-        self._current_batch_write_candidate_block_ids.update(
-            bid for bid in dst_block_ids if bid != 0
-        )
+        # A sync load's destination is written before the forward (and may
+        # be zeroed or copied even earlier). An async load is submitted at
+        # bind, so its destination is late unless another early writer hits it.
+        self._note_write_blocks(dst_block_ids, early=sync_load)
 
         load_job_id = self._generate_job_id()
         self._current_batch_load_jobs[load_job_id] = TransferJob(
@@ -1474,19 +1491,34 @@ class OffloadingConnectorScheduler:
                     num_prefix_blocks = self._num_prefix_blocks(
                         group_idx, local_prefix_tokens
                     )
-                    self._current_batch_write_candidate_block_ids.update(
-                        bid for bid in group_blocks[num_prefix_blocks:] if bid != 0
+                    # Mamba state is pre-copied before bind. Attention past
+                    # the prefix is written in the forward, so it stays late
+                    # unless zero or CoW also names the block.
+                    self._note_write_blocks(
+                        group_blocks[num_prefix_blocks:],
+                        early=self._is_mamba_group(group_idx),
                     )
 
-        self._current_batch_write_candidate_block_ids.update(
-            bid for bid in scheduler_output.new_block_ids_to_zero or () if bid != 0
+        self._note_write_blocks(
+            scheduler_output.new_block_ids_to_zero or (), early=True
         )
-        for copy in scheduler_output.kv_cache_block_copies or ():
-            self._current_batch_write_candidate_block_ids.add(copy.dst_block_id)
-
-        for group_ckpts in (scheduler_output.mamba_prefill_checkpoints or {}).values():
-            for _, block_id in group_ckpts.values():
-                self._current_batch_write_candidate_block_ids.add(block_id)
+        self._note_write_blocks(
+            (
+                copy.dst_block_id
+                for copy in scheduler_output.kv_cache_block_copies or ()
+            ),
+            early=True,
+        )
+        self._note_write_blocks(
+            (
+                block_id
+                for group_ckpts in (
+                    scheduler_output.mamba_prefill_checkpoints or {}
+                ).values()
+                for _, block_id in group_ckpts.values()
+            ),
+            early=True,
+        )
 
         # Zero out stale block_ids in sliding window groups' pending-store
         # positions. Only sliding window groups can have stale entries (blocks
@@ -1581,6 +1613,32 @@ class OffloadingConnectorScheduler:
                     self._current_batch_jobs_to_flush.add(job_id)
         return job_id
 
+    def _partition_flush_jobs(self) -> tuple[set[int], set[int]]:
+        """Early if any fenced block is overwritten before bind; else late.
+
+        A missing block list (cache reset, or a load) stays early: the
+        transfer has to finish before zero when its writer is unknown.
+        One submit_store is one transfer, so any early block makes the job early.
+        """
+        early_blocks = self._current_batch_early_writer_block_ids
+        early: set[int] = set()
+        late: set[int] = set()
+        for job_id in self._current_batch_jobs_to_flush:
+            status = self._job_statuses.get(job_id)
+            blocks = (
+                ()
+                if status is None
+                else (
+                    *(status.fenced_block_ids or ()),
+                    *(status.deferred_fence_block_ids or ()),
+                )
+            )
+            if not blocks or any(block_id in early_blocks for block_id in blocks):
+                early.add(job_id)
+            else:
+                late.add(job_id)
+        return early, late
+
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
@@ -1655,10 +1713,13 @@ class OffloadingConnectorScheduler:
                 sink = _StoreJobSink(self, handler.trigger)
                 handler.build_store_jobs(scheduler_output, self._req_status, sink)
                 store_jobs |= sink.jobs
+        early_jobs, late_jobs = self._partition_flush_jobs()
         meta = OffloadingConnectorMetadata(
             load_jobs=self._current_batch_load_jobs,
             store_jobs=store_jobs,
             jobs_to_flush=self._current_batch_jobs_to_flush,
+            early_jobs_to_flush=early_jobs,
+            late_jobs_to_flush=late_jobs,
             offloading_enabled=self._offloading_enabled,
         )
 
@@ -1677,6 +1738,7 @@ class OffloadingConnectorScheduler:
         self._current_batch_sync_load_bytes = 0
         self._current_batch_jobs_to_flush = set()
         self._current_batch_write_candidate_block_ids = set()
+        self._current_batch_early_writer_block_ids = set()
 
         # Last manager call of schedule(), after every prepare_store and
         # on_request_finished above. on_schedule_end is documented as running at
@@ -1963,6 +2025,7 @@ class OffloadingConnectorScheduler:
         assert not self._current_batch_load_jobs
         assert not self._current_batch_sync_loads
         assert not self._current_batch_write_candidate_block_ids
+        assert not self._current_batch_early_writer_block_ids
 
         # Held for the whole reset. manager.reset_cache() drains tiers by
         # polling them itself, so a tier-poll thread locked out here loses

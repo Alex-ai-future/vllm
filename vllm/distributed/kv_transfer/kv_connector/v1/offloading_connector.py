@@ -132,6 +132,9 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         if worker is None:
             return
         assert isinstance(connector_metadata, OffloadingConnectorMetadata)
+        # Late flushes are overwritten by loads or by the forward, not by
+        # the zero/CoW that already ran. Nothing to do when the set is empty.
+        worker.wait_for_late_flushes()
         if not connector_metadata.offloading_enabled:
             assert (
                 not connector_metadata.store_jobs and not connector_metadata.load_jobs

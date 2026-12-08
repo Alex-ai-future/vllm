@@ -51,6 +51,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
     TransferJob,
+    TransferJobStatus,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
@@ -399,8 +400,9 @@ def test_swa_offload_window_covers_unaligned_hit(
 def _make_partial_tail_scheduler(
     recurrent_only: bool = False,
     manager: OffloadingManager | None = None,
-    change_config: Callable[[SchedulerOffloadConfig], SchedulerOffloadConfig]
-    | None = None,
+    change_config: (
+        Callable[[SchedulerOffloadConfig], SchedulerOffloadConfig] | None
+    ) = None,
 ) -> OffloadingConnectorScheduler:
     vllm_config = _make_vllm_config(extra_config={"self_describing_kv_events": True})
     vllm_config.cache_config.prefix_match_unit = None if recurrent_only else 4
@@ -904,6 +906,128 @@ def test_aligned_boundary_store_flushes_before_block_reuse(reuse_kind):
     assert isinstance(meta, OffloadingConnectorMetadata)
 
     assert meta.jobs_to_flush == {job_id}
+    assert meta.early_jobs_to_flush == {job_id}
+    assert not meta.late_jobs_to_flush
+
+
+def _seed_fenced_store(
+    scheduler: OffloadingConnectorScheduler,
+    job_id: int,
+    block_ids: list[int],
+    *,
+    deferred_block_ids: list[int] | None = None,
+) -> None:
+    scheduler._job_statuses[job_id] = TransferJobStatus(
+        req_id="req",
+        pending_count=1,
+        keys=(),
+        is_store=True,
+        fenced_block_ids=list(block_ids) or None,
+        deferred_fence_block_ids=deferred_block_ids,
+    )
+    for block_id in (*block_ids, *(deferred_block_ids or ())):
+        scheduler._block_id_to_pending_jobs.setdefault(block_id, set()).add(job_id)
+
+
+def test_one_zeroed_block_keeps_flush_job_early():
+    """One zeroed block makes the whole store early, even if another fenced
+    block is only written by attention in the forward."""
+    scheduler = _make_partial_tail_scheduler()
+    _make_partial_tail_request(scheduler)
+    _seed_fenced_store(scheduler, 7, [20], deferred_block_ids=[10])
+    output = SchedulerOutput.make_empty()
+    output.new_block_ids_to_zero = [10]
+    output.scheduled_cached_reqs.req_ids = ["req"]
+    output.scheduled_cached_reqs.new_block_ids = [([20], [])]
+    meta = scheduler.build_connector_meta(output)
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    assert meta.jobs_to_flush == {7}
+    assert meta.early_jobs_to_flush == {7}
+    assert not meta.late_jobs_to_flush
+
+
+def test_attention_block_reuse_without_zero_is_late():
+    scheduler = _make_partial_tail_scheduler()
+    _make_partial_tail_request(scheduler)
+    _seed_fenced_store(scheduler, 7, [20])
+    output = SchedulerOutput.make_empty()
+    output.scheduled_cached_reqs.req_ids = ["req"]
+    output.scheduled_cached_reqs.new_block_ids = [([20], [])]
+    meta = scheduler.build_connector_meta(output)
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    assert meta.late_jobs_to_flush == {7}
+    assert not meta.early_jobs_to_flush
+    assert meta.jobs_to_flush == {7}
+
+
+@pytest.mark.parametrize("hits_zero", [False, True])
+def test_preemption_flush_follows_early_writers(hits_zero: bool):
+    scheduler = _make_partial_tail_scheduler()
+    request = _make_partial_tail_request(scheduler)
+    _seed_fenced_store(scheduler, 7, [77])
+    scheduler._req_status[request.request_id].transfer_jobs.add(7)
+    output = SchedulerOutput.make_empty()
+    output.preempted_req_ids = {request.request_id}
+    if hits_zero:
+        output.new_block_ids_to_zero = [77]
+    meta = scheduler.build_connector_meta(output)
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    assert meta.jobs_to_flush == {7}
+    if hits_zero:
+        assert meta.early_jobs_to_flush == {7}
+        assert not meta.late_jobs_to_flush
+    else:
+        assert meta.late_jobs_to_flush == {7}
+        assert not meta.early_jobs_to_flush
+
+
+def test_reset_flush_ids_without_job_state_are_early():
+    scheduler = _make_partial_tail_scheduler()
+    _seed_fenced_store(scheduler, 7, [77])
+    scheduler.reset_cache()
+    assert 7 not in scheduler._job_statuses
+    meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    assert meta.early_jobs_to_flush == {7}
+    assert not meta.late_jobs_to_flush
+
+
+@pytest.mark.parametrize("sync_load", [False, True])
+def test_load_destination_flush_is_early_only_for_sync(sync_load: bool):
+    """Async-load destinations are waited at bind. Sync-load destinations
+    are early, with zero and CoW."""
+    scheduler = _make_partial_tail_scheduler()
+    request = _make_partial_tail_request(scheduler, num_tokens=32)
+    req_status = scheduler._req_status["req"]
+    req_status.num_locally_computed_tokens = 0
+    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
+    _as_mock(scheduler.manager.prepare_store).side_effect = (
+        lambda keys, req_context, trigger: generate_store_output(keys)
+    )
+    assert scheduler._lookup(req_status) == 28
+    _seed_fenced_store(scheduler, 7, [31])
+    if sync_load:
+        scheduler._current_batch_sync_loads.add(request.request_id)
+
+    scheduler.update_state_after_alloc(
+        request,
+        KVCacheBlocks(
+            (
+                [KVCacheBlock(31), KVCacheBlock(32)],
+                [KVCacheBlock(0, is_null=True), KVCacheBlock(41)],
+            )
+        ),
+        num_external_tokens=28,
+    )
+    meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    assert 7 in (meta.jobs_to_flush or set())
+    if sync_load:
+        assert meta.early_jobs_to_flush == {7}
+        assert not meta.late_jobs_to_flush
+    else:
+        assert meta.late_jobs_to_flush == {7}
+        assert not meta.early_jobs_to_flush
 
 
 def _make_dcp_shaped_hybrid_scheduler(
@@ -2077,9 +2201,11 @@ def test_external_cache_hit_sources_use_loaded_attention_ranges(
         block_groups.append(
             [
                 KVCacheBlock(
-                    0
-                    if group_idx == len(groups) - 1 and i < 2 * blocks_per_chunk
-                    else 1 + group_idx * 100 + i,
+                    (
+                        0
+                        if group_idx == len(groups) - 1 and i < 2 * blocks_per_chunk
+                        else 1 + group_idx * 100 + i
+                    ),
                     is_null=group_idx == len(groups) - 1 and i < 2 * blocks_per_chunk,
                 )
                 for i in range(4 * blocks_per_chunk)

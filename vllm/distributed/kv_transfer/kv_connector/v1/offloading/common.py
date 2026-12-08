@@ -95,6 +95,11 @@ class OffloadingConnectorMetadata(KVConnectorMetadata):
     load_jobs: dict[int, TransferJob]
     store_jobs: dict[int, TransferJob]
     jobs_to_flush: set[int] | None = None
+    # Partition of jobs_to_flush. Early jobs are waited before zero/CoW;
+    # late jobs are waited at bind, before loads. Both None means the
+    # caller did not split, and every flush id is early.
+    early_jobs_to_flush: set[int] | None = None
+    late_jobs_to_flush: set[int] | None = None
     # False until every worker reported ready under async_init.
     offloading_enabled: bool = True
 
