@@ -1284,18 +1284,13 @@ class OffloadingConnectorScheduler:
         return sources
 
     def _add_early_blocks(self, block_ids: Iterable[int]) -> None:
-        live = {block_id for block_id in block_ids if block_id != 0}
-        if not live:
-            return
-        self._early_writer_block_ids.update(live)
-        self._late_writer_block_ids.difference_update(live)
+        self._early_writer_block_ids.update(
+            block_id for block_id in block_ids if block_id != 0
+        )
 
     def _add_late_blocks(self, block_ids: Iterable[int]) -> None:
-        early = self._early_writer_block_ids
         self._late_writer_block_ids.update(
-            block_id
-            for block_id in block_ids
-            if block_id != 0 and block_id not in early
+            block_id for block_id in block_ids if block_id != 0
         )
 
     def _block_is_written(self, block_id: int) -> bool:
@@ -1318,9 +1313,8 @@ class OffloadingConnectorScheduler:
         if not blocks or any(
             block_id in self._early_writer_block_ids for block_id in blocks
         ):
-            self._late_jobs_to_flush.discard(job_id)
             self._early_jobs_to_flush.add(job_id)
-        elif job_id not in self._early_jobs_to_flush:
+        else:
             self._late_jobs_to_flush.add(job_id)
 
     def _num_prefix_blocks(self, group_idx: int, local_prefix_tokens: int) -> int:
@@ -1660,6 +1654,8 @@ class OffloadingConnectorScheduler:
                 _RESET_FENCE_WARN_S,
             )
         self._update_req_states(scheduler_output)
+        # Every writer is noted above. Early blocks win in one pass.
+        self._late_writer_block_ids.difference_update(self._early_writer_block_ids)
         schedule_end_context = ScheduleEndContext(
             new_req_ids=[req.req_id for req in scheduler_output.scheduled_new_reqs],
             preempted_req_ids=scheduler_output.preempted_req_ids or (),
@@ -1706,6 +1702,7 @@ class OffloadingConnectorScheduler:
                 sink = _StoreJobSink(self, handler.trigger)
                 handler.build_store_jobs(scheduler_output, self._req_status, sink)
                 store_jobs |= sink.jobs
+        self._late_jobs_to_flush.difference_update(self._early_jobs_to_flush)
         meta = OffloadingConnectorMetadata(
             load_jobs=self._current_batch_load_jobs,
             store_jobs=store_jobs,
@@ -2026,11 +2023,9 @@ class OffloadingConnectorScheduler:
             self._reset_cache()
 
     def _reset_cache(self) -> None:
-        # Flush all in-flight jobs. Their state is dropped below, so they
-        # stay early: the worker cannot tell which block a reset will reuse.
-        reset_jobs = set(self._job_statuses)
-        self._late_jobs_to_flush.difference_update(reset_jobs)
-        self._early_jobs_to_flush.update(reset_jobs)
+        # State is dropped below, so these ids stay early. Overlap with late
+        # is removed once, when the next step builds its flush jobs.
+        self._early_jobs_to_flush.update(self._job_statuses)
 
         for req_id, status in list(self._req_status.items()):
             if status.req.is_finished():
