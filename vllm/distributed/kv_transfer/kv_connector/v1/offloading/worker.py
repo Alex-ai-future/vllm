@@ -245,7 +245,8 @@ class OffloadingConnectorWorker:
         # Early, then late, then background. A FIFO D2H chain would otherwise
         # make the early wait sit behind deferred stores. Only the early set
         # is waited here, before the runner zeroes blocks and applies CoW.
-        early, late = self._split_flush_ids(kv_connector_metadata)
+        early = kv_connector_metadata.early_jobs_to_flush
+        late = kv_connector_metadata.late_jobs_to_flush
         early_entries = self._dequeue_flush_stores(kv_connector_metadata, early)
         late_entries = self._dequeue_flush_stores(kv_connector_metadata, late)
         background = self._unsubmitted_store_jobs
@@ -264,15 +265,6 @@ class OffloadingConnectorWorker:
         assert self.worker is not None
         self.worker.wait(self._late_flush_job_ids)
         self._late_flush_job_ids = set()
-
-    def _split_flush_ids(
-        self, metadata: OffloadingConnectorMetadata
-    ) -> tuple[set[int], set[int]]:
-        early = metadata.early_jobs_to_flush
-        late = metadata.late_jobs_to_flush
-        if early is None and late is None:
-            return set(metadata.jobs_to_flush or ()), set()
-        return set(early or ()), set(late or ())
 
     def _dequeue_flush_stores(
         self, metadata: OffloadingConnectorMetadata, job_ids: set[int]
@@ -342,7 +334,7 @@ class OffloadingConnectorWorker:
         tuple of (finished_sending, finished_recving). Stores never
         emit finished_sending — the scheduler tracks store completion
         via kv_connector_worker_meta.completed_jobs and fences any
-        block reuse via jobs_to_flush. Loads still emit
+        block reuse via the early and late flush sets. Loads still emit
         finished_recving so the base scheduler can resume requests
         blocked on remote KV (and free aborted-during-load reqs).
 

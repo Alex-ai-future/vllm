@@ -905,9 +905,12 @@ def test_aligned_boundary_store_flushes_before_block_reuse(reuse_kind):
     meta = scheduler.build_connector_meta(output)
     assert isinstance(meta, OffloadingConnectorMetadata)
 
-    assert meta.jobs_to_flush == {job_id}
     assert meta.early_jobs_to_flush == {job_id}
     assert not meta.late_jobs_to_flush
+
+
+def _flush_job_ids(meta: OffloadingConnectorMetadata) -> set[int]:
+    return meta.early_jobs_to_flush | meta.late_jobs_to_flush
 
 
 def _seed_fenced_store(
@@ -941,7 +944,6 @@ def test_one_zeroed_block_keeps_flush_job_early():
     output.scheduled_cached_reqs.new_block_ids = [([20], [])]
     meta = scheduler.build_connector_meta(output)
     assert isinstance(meta, OffloadingConnectorMetadata)
-    assert meta.jobs_to_flush == {7}
     assert meta.early_jobs_to_flush == {7}
     assert not meta.late_jobs_to_flush
 
@@ -957,7 +959,6 @@ def test_attention_block_reuse_without_zero_is_late():
     assert isinstance(meta, OffloadingConnectorMetadata)
     assert meta.late_jobs_to_flush == {7}
     assert not meta.early_jobs_to_flush
-    assert meta.jobs_to_flush == {7}
 
 
 @pytest.mark.parametrize("hits_zero", [False, True])
@@ -972,7 +973,7 @@ def test_preemption_flush_follows_early_writers(hits_zero: bool):
         output.new_block_ids_to_zero = [77]
     meta = scheduler.build_connector_meta(output)
     assert isinstance(meta, OffloadingConnectorMetadata)
-    assert meta.jobs_to_flush == {7}
+    assert _flush_job_ids(meta) == {7}
     if hits_zero:
         assert meta.early_jobs_to_flush == {7}
         assert not meta.late_jobs_to_flush
@@ -1021,7 +1022,7 @@ def test_load_destination_flush_is_early_only_for_sync(sync_load: bool):
     )
     meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
     assert isinstance(meta, OffloadingConnectorMetadata)
-    assert 7 in (meta.jobs_to_flush or set())
+    assert 7 in _flush_job_ids(meta)
     if sync_load:
         assert meta.early_jobs_to_flush == {7}
         assert not meta.late_jobs_to_flush
@@ -2783,7 +2784,7 @@ def test_cache_reset_holds_promotions_until_flushed_jobs_report(promotes):
         output = scheduler.schedule()
         meta = output.kv_connector_metadata
         assert isinstance(meta, OffloadingConnectorMetadata)
-        assert meta.jobs_to_flush == flushed
+        assert _flush_job_ids(meta) == flushed
         _report_jobs(scheduler, output, flushed)
 
         assert not scheduler.has_requests()
@@ -2895,7 +2896,7 @@ def test_cache_reset_twice_before_a_step_still_flushes():
         output = scheduler.schedule()
         meta = output.kv_connector_metadata
         assert isinstance(meta, OffloadingConnectorMetadata)
-        assert meta.jobs_to_flush == flushed
+        assert _flush_job_ids(meta) == flushed
         _report_jobs(scheduler, output, flushed)
         assert not scheduler.has_requests()
     finally:
@@ -5331,7 +5332,7 @@ def test_full_attention_pending_store_fence(async_scheduling, shared_prefix):
     assert b_block.block_id == block_id
     if shared_prefix:
         assert b_block.block_hash == block_hash and b_block.ref_cnt == 1
-        assert not (metadata.jobs_to_flush or set()) & jobs
+        assert not _flush_job_ids(metadata) & jobs
         scheduler.update_from_output(
             output,
             create_model_runner_output(
@@ -5344,7 +5345,7 @@ def test_full_attention_pending_store_fence(async_scheduling, shared_prefix):
         assert manager.lookup(key, state.req_context) is LookupResult.HIT
     else:
         assert b_block.block_hash != block_hash
-        assert jobs <= (metadata.jobs_to_flush or set())
+        assert jobs <= _flush_job_ids(metadata)
 
 
 @pytest.mark.cpu_test
@@ -5421,7 +5422,7 @@ def test_hisparse_host_block_id_does_not_flush_gpu_store(async_scheduling):
     b_blocks = scheduler.kv_cache_manager.get_blocks(request_b.request_id).blocks
     assert b_blocks[0][0].block_id == gpu_block_id
     assert b_blocks[1][0].block_id != gpu_block_id
-    assert not (metadata.jobs_to_flush or set()) & jobs
+    assert not _flush_job_ids(metadata) & jobs
 
 
 @pytest.mark.cpu_test
@@ -5490,11 +5491,11 @@ def test_full_attention_pending_store_with_bounded_replay(prefix_tokens):
     if prefix_tokens > 8:
         assert b_ids[0][: len(a_ids)] == a_ids
         assert output.scheduled_new_reqs[0].replay_start == prefix_tokens - 8
-        assert not (metadata.jobs_to_flush or set()) & jobs
+        assert not _flush_job_ids(metadata) & jobs
     else:
         assert output.scheduled_new_reqs[0].num_computed_tokens == 0
         assert set(a_ids) & set().union(*b_ids)
-        assert jobs <= (metadata.jobs_to_flush or set())
+        assert jobs <= _flush_job_ids(metadata)
 
 
 @pytest.mark.cpu_test
@@ -5645,17 +5646,17 @@ def test_async_load_fences_block_writes(
         assert layout == "gdn-mtp"
         assert load.sync
         assert consumer.request_id in output.num_scheduled_tokens
-        assert metadata.jobs_to_flush == overlapping_stores
+        assert _flush_job_ids(metadata) == overlapping_stores
         return
     assert not load.sync
     assert not output.num_scheduled_tokens
     assert not output.kv_cache_block_copies
     if layout == "mixed-swa":
         assert reserved_blocks <= set(output.new_block_ids_to_zero or ())
-        assert metadata.jobs_to_flush == overlapping_stores
+        assert _flush_job_ids(metadata) == overlapping_stores
     else:
         assert not output.new_block_ids_to_zero
-        assert not metadata.jobs_to_flush
+        assert not _flush_job_ids(metadata)
 
     completed_jobs = {load_id: 1}
     if store_finishes_during_load:
@@ -5678,7 +5679,7 @@ def test_async_load_fences_block_writes(
     if layout != "gdn-mtp":
         assert new_req.replay_start == 4
         assert reserved_blocks.issubset(new_req.block_ids[1])
-    assert metadata.jobs_to_flush == (
+    assert _flush_job_ids(metadata) == (
         set() if store_finishes_during_load else overlapping_stores
     )
 
@@ -6364,7 +6365,11 @@ def test_reset_cache(request_runner, async_scheduling: bool):
 
     # In-flight load jobs must be queued for flushing to prevent CUDA stream
     # races between old loads and new post-reset stores.
-    assert load_job_ids <= runner.connector_scheduler._current_batch_jobs_to_flush
+    flush_ids = (
+        runner.connector_scheduler._early_jobs_to_flush
+        | runner.connector_scheduler._late_jobs_to_flush
+    )
+    assert load_job_ids <= flush_ids
 
     # All internal job tracking must be cleared.
     assert not runner.connector_scheduler._job_statuses
@@ -6515,7 +6520,7 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
     """A preempted request can be scheduled again before flush output is read.
 
     EngineCore.step_with_batch_queue() may schedule a new batch while a prior
-    preemption batch is still queued. The store completion from jobs_to_flush is
+    preemption batch is still queued. The store completion from the flush sets is
     only cleared when that queued output reaches update_from_output(), so the
     re-admission path must defer while the scheduler still tracks the store.
     """
@@ -6556,7 +6561,7 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
     preempt_output = runner.scheduler.schedule()
     assert preempt_output.preempted_req_ids == {req_id}
     assert preempt_output.kv_connector_metadata is not None
-    assert pending_store_jobs <= preempt_output.kv_connector_metadata.jobs_to_flush
+    assert pending_store_jobs <= _flush_job_ids(preempt_output.kv_connector_metadata)
     assert req_status.transfer_jobs == pending_store_jobs
 
     # Simulate the async batch-queue window: schedule again before the

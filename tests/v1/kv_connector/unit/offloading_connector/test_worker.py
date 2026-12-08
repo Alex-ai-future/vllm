@@ -291,7 +291,6 @@ def test_flush_submit_order_waits_early_before_late():
     metadata = OffloadingConnectorMetadata(
         load_jobs={},
         store_jobs={2: _store_job(2), 3: _store_job(3)},
-        jobs_to_flush={2, 3},
         early_jobs_to_flush={2},
         late_jobs_to_flush={3},
     )
@@ -327,8 +326,6 @@ def test_late_only_flush_is_not_waited_before_bind():
     metadata = OffloadingConnectorMetadata(
         load_jobs={},
         store_jobs={4: _store_job(4)},
-        jobs_to_flush={4},
-        early_jobs_to_flush=set(),
         late_jobs_to_flush={4},
     )
     assert worker.worker is not None
@@ -353,7 +350,7 @@ def test_handle_preemptions_non_writer_acks_flushed_store():
         rank=1,
     )
     metadata = _store_metadata(10)
-    metadata.jobs_to_flush = {10}
+    metadata.early_jobs_to_flush = {10}
 
     worker.handle_preemptions(metadata)
 
