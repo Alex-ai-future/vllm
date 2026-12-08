@@ -1654,8 +1654,6 @@ class OffloadingConnectorScheduler:
                 _RESET_FENCE_WARN_S,
             )
         self._update_req_states(scheduler_output)
-        # Every writer is noted above. Early blocks win in one pass.
-        self._late_writer_block_ids.difference_update(self._early_writer_block_ids)
         schedule_end_context = ScheduleEndContext(
             new_req_ids=[req.req_id for req in scheduler_output.scheduled_new_reqs],
             preempted_req_ids=scheduler_output.preempted_req_ids or (),
