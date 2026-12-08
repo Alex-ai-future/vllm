@@ -271,6 +271,78 @@ def test_prepare_store_kv_non_replicated_rank_gt_zero_queues_store():
     assert worker._unsubmitted_store_jobs == []
 
 
+def _store_job(block_id: int) -> TransferJob:
+    return TransferJob(
+        req_id="req",
+        src_spec=GPULoadStoreSpec([block_id], group_sizes=(1,), block_indices=(0,)),
+        dst_spec=LoadStoreSpec(),
+    )
+
+
+def test_flush_submit_order_waits_early_before_late():
+    """Early flushes are submitted and waited before zero. Late flushes are
+    submitted in that same call but waited at bind, and neither waits behind
+    a background store on the D2H chain.
+    """
+    worker, _ = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+    worker.prepare_store_kv(_store_metadata(1))
+    metadata = OffloadingConnectorMetadata(
+        load_jobs={},
+        store_jobs={2: _store_job(2), 3: _store_job(3)},
+        early_jobs_to_flush={2},
+        late_jobs_to_flush={3},
+    )
+    submitted: list[int] = []
+
+    def submit_store(job_id, device_ptrs, dst_spec):
+        submitted.append(job_id)
+        return True
+
+    assert worker.worker is not None
+    worker.worker.submit_store.side_effect = submit_store
+
+    worker.handle_preemptions(metadata)
+
+    assert submitted == [2, 3, 1]
+    worker.worker.wait.assert_called_once_with({2})
+    assert worker._late_flush_job_ids == {3}
+    assert metadata.store_jobs == {}
+
+    connector = OffloadingConnector.__new__(OffloadingConnector)
+    connector.connector_worker = worker
+    connector.bind_connector_metadata(metadata)
+
+    assert worker.worker.wait.call_args_list[1].args == ({3},)
+    assert worker._late_flush_job_ids == set()
+
+
+def test_late_only_flush_is_not_waited_before_bind():
+    """A late flush must not block the zero path. bind waits it, before loads."""
+    worker, _ = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+    metadata = OffloadingConnectorMetadata(
+        load_jobs={},
+        store_jobs={4: _store_job(4)},
+        late_jobs_to_flush={4},
+    )
+    assert worker.worker is not None
+    worker.worker.submit_store.return_value = True
+
+    worker.handle_preemptions(metadata)
+
+    worker.worker.submit_store.assert_called_once()
+    worker.worker.wait.assert_not_called()
+
+    connector = OffloadingConnector.__new__(OffloadingConnector)
+    connector.connector_worker = worker
+    connector.bind_connector_metadata(metadata)
+
+    worker.worker.wait.assert_called_once_with({4})
+
+
 def test_handle_preemptions_non_writer_acks_flushed_store():
     worker, _ = _make_worker(
         KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]),
@@ -278,7 +350,7 @@ def test_handle_preemptions_non_writer_acks_flushed_store():
         rank=1,
     )
     metadata = _store_metadata(10)
-    metadata.jobs_to_flush = {10}
+    metadata.early_jobs_to_flush = {10}
 
     worker.handle_preemptions(metadata)
 
