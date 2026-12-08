@@ -4373,21 +4373,16 @@ def test_swa_retry_keeps_internal_null_block_in_store_spec(request_runner):
     handler = runner.connector_scheduler._store_handlers[StoreTrigger.ON_COMPUTE]
     assert handler._next_idxs(req_status) == [0]
     state = req_status.group_states[0]
-    # The window has released the prefix, so those cells are already empty.
-    # Offset 6 is the null inside the chunk the request still holds.
-    assert state.block_ids[:9] == [0] * 7 + state.block_ids[7:9]
-    assert all(block_id != 0 for block_id in state.block_ids[7:9])
+    assert state.block_ids[6] == 0
     runner.manager.prepare_store.side_effect = lambda keys, ctx, trigger: (
         generate_store_output(keys)
     )
     output = runner.scheduler.schedule()
     [job] = output.kv_connector_metadata.store_jobs.values()
     assert isinstance(job.src_spec, GPULoadStoreSpec)
-    # The stored chunk keeps that null as a placeholder, so the two live
-    # blocks keep their offsets inside the chunk.
-    assert job.src_spec.block_ids.tolist() == state.block_ids[6:9]
-    assert job.src_spec.group_sizes == [3]
-    assert job.src_spec.block_indices == [6]
+    assert job.src_spec.block_ids.tolist() == state.block_ids[:9]
+    assert job.src_spec.group_sizes == [9]
+    assert job.src_spec.block_indices == [0]
 
 
 @pytest.mark.parametrize("async_scheduling", [True, False])
@@ -6088,8 +6083,8 @@ def test_aborted_session_update_stores_no_reallocated_block(
 ):
     """A streaming update raises a session's offload_prompt_only limit over its
     last turn's decode. Aborted before it is scheduled again, the session
-    stores only blocks it still holds. Slots the window released are already
-    empty, so a reallocated block is not stored under the old position.
+    stores from those positions, so none of them may still name a
+    sliding-window block that was freed and reallocated during the decode.
     """
     block_size = 4
     runner = request_runner(
@@ -6121,9 +6116,10 @@ def test_aborted_session_update_stores_no_reallocated_block(
 
     runner.new_request(token_ids=[1] * block_size, req_id="s", resumable=True)
     runner.scheduler.finish_requests(("s",), RequestStatus.FINISHED_ABORTED)
-    # Released slots are already empty, including blocks that were not
-    # reused. The abort store only copies the two blocks still held.
-    runner.run(decoded_tokens=[], expected_stored=(17, 18))
+    # Only blocks the session holds, or freed and never reallocated, are
+    # stored. Async scheduling also reallocates block 12.
+    first_kept = 13 if async_scheduling else 12
+    runner.run(decoded_tokens=[], expected_stored=tuple(range(first_kept, 19)))
 
 
 def _make_access_mode_scheduler(
@@ -6942,8 +6938,8 @@ def test_stale_sliding_window_block_after_cache_reset(
         expected_flushed=(1, 2, 3),
     )
 
-    # The slot is already empty once the window releases it. Reset only
-    # rewinds the store cursor; it does not repair this list.
+    # Position 0 was stored, then left the window. That prefix cell is
+    # already empty. Reset only rewinds the store cursor.
     status = runner.connector_scheduler._req_status["0"]
     block_ids = status.group_states[0].block_ids
     core_ids = runner.scheduler.kv_cache_manager.get_block_ids("0")[0]
@@ -7018,8 +7014,8 @@ def test_sliding_window_cache_reset_next_to_full_attention(
     request_runner, async_scheduling: bool, reset_running_requests: bool
 ):
     """A preempted request restarts from a cleared block list. A request that
-    keeps running re-stores only the sliding-window blocks it still holds;
-    those ids were cleared when the window moved, not during reset.
+    keeps running re-stores sliding-window blocks still held when the cursor
+    rewound. Slots released before that rewind are already empty.
     """
     block_size = 4
     spec_kwargs = dict(num_kv_heads=1, head_size=1, dtype=torch.float32)
@@ -7057,10 +7053,9 @@ def test_sliding_window_cache_reset_next_to_full_attention(
         # The request is recomputed into fresh blocks and stored again.
         expected_stored: tuple[int | tuple[int, int], ...] = (0, 1, 2, 3)
     else:
-        # Only sliding-window blocks the request still holds are stored.
-        # Async scheduling frees offset 1 on this step; the store sees
-        # that null, same as the synchronous free.
-        live = (2, 3)
+        # Only sliding-window blocks still held when the cursor rewound are
+        # stored. With async scheduling, offset 1 is freed one step later.
+        live = (1, 2, 3) if async_scheduling else (2, 3)
         expected_stored = tuple((0, i) for i in range(4)) + tuple((1, i) for i in live)
     runner.run(
         decoded_tokens=[EOS_TOKEN_ID],

@@ -1496,10 +1496,9 @@ class OffloadingConnectorScheduler:
         # [first pending chunk * bsf, end) need checking, where the first
         # pending chunk is the lowest over the handlers and end is the
         # pre-extend length: earlier positions were already offloaded, later
-        # ones are fresh allocations from this step. Slots the scheduler has
-        # already nulled, including that prefix, are cleared afterwards.
-        # Positions past the
-        # request's offload token limit are never stored, unless a streaming
+        # ones are fresh allocations from this step. That stored prefix is
+        # cleared afterwards where the scheduler has released it. Positions past
+        # the request's offload token limit are never stored, unless a streaming
         # update raises the limit of a resumable request.
         if (
             self._sliding_window_groups
@@ -1536,17 +1535,19 @@ class OffloadingConnectorScheduler:
                         ):
                             group_state.block_ids[j] = 0
 
-        # A slot the scheduler has nulled is already empty, including a chunk
-        # whose store has not succeeded yet.
+        # Slots behind the store cursor are not read until reset rewinds it.
+        # Clear them once the scheduler has released the block. The pending
+        # range above still keeps a block until it is reused.
         self._clear_released_sliding_window_block_ids()
 
     def _clear_released_sliding_window_block_ids(self) -> None:
-        """Drop sliding-window ids the scheduler no longer holds.
+        """Drop stored sliding-window ids the scheduler no longer holds.
 
-        `get_block_ids` includes the null slots `remove_skipped_blocks`
-        leaves behind. An empty table means the request is not in the
-        manager, so it is left alone. A connector built without
-        `bind_core_block_ids` keeps the write-candidate scan above.
+        Only the prefix behind `first_live_chunk_idx` is updated. That index
+        already steps back to a final SWA tail that will be stored again.
+        An empty scheduler table means the request is not in the manager, so
+        it is left alone. A connector built without `bind_core_block_ids`
+        keeps the write-candidate scan above.
         """
         core_block_ids = self._core_block_ids
         if (
@@ -1555,6 +1556,7 @@ class OffloadingConnectorScheduler:
             or not self._req_status
         ):
             return
+        blocks_per_chunk = self.config.blocks_per_chunk
         for req_id, status in self._req_status.items():
             core_ids = core_block_ids(req_id)
             for config_group_idx in self._sliding_window_groups:
@@ -1563,7 +1565,20 @@ class OffloadingConnectorScheduler:
                 if not ids:
                     continue
                 block_ids = status.group_states[config_group_idx].block_ids
-                for j in range(min(len(block_ids), len(ids))):
+                first_live_idxs = (
+                    handler.first_live_chunk_idx(status, config_group_idx)
+                    for handler in self._store_handlers.values()
+                )
+                prefix_end = min(
+                    min(
+                        (idx for idx in first_live_idxs if idx is not None),
+                        default=0,
+                    )
+                    * blocks_per_chunk,
+                    len(block_ids),
+                    len(ids),
+                )
+                for j in range(prefix_end):
                     if ids[j] == 0:
                         block_ids[j] = 0
 
