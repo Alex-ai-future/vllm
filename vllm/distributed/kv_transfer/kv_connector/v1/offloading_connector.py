@@ -128,16 +128,22 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
 
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         super().bind_connector_metadata(connector_metadata)
-        worker = self.connector_worker
-        if worker is None:
+        if self.connector_worker is None:
             return
         assert isinstance(connector_metadata, OffloadingConnectorMetadata)
         if not connector_metadata.offloading_enabled:
             assert (
                 not connector_metadata.store_jobs and not connector_metadata.load_jobs
             )
-        if connector_metadata.load_jobs:
-            worker.submit_loads(connector_metadata)
+
+    def submit_loads_before_forward(self) -> None:
+        worker = self.connector_worker
+        if worker is None:
+            return
+        metadata = self._connector_metadata
+        assert isinstance(metadata, OffloadingConnectorMetadata)
+        if metadata.load_jobs:
+            worker.submit_loads(metadata)
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         assert self.connector_worker is not None

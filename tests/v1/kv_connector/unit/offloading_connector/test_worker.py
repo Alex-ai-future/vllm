@@ -335,14 +335,16 @@ def test_load_completion(sync: bool):
     assert meta.transfer_stats.store.is_empty()
 
 
-def test_bind_submits_loads_and_start_load_kv_does_not():
-    """Loads go out in bind. start_load_kv only flushes stores."""
+def test_pre_forward_submits_loads_once_and_start_load_kv_does_not():
+    """Loads go out once from the pre-forward hook, not from bind or start_load_kv."""
     connector = OffloadingConnector.__new__(OffloadingConnector)
     worker = MagicMock()
     connector.connector_worker = worker
     metadata = _load_metadata(11)
 
     connector.bind_connector_metadata(metadata)
+    worker.submit_loads.assert_not_called()
+    connector.submit_loads_before_forward()
     connector.start_load_kv(MagicMock())
 
     worker.submit_loads.assert_called_once_with(metadata)
@@ -356,6 +358,7 @@ def test_start_load_kv_flushes_stores_when_there_are_no_loads():
     metadata = _empty_metadata()
 
     connector.bind_connector_metadata(metadata)
+    connector.submit_loads_before_forward()
     connector.start_load_kv(MagicMock())
 
     worker.submit_loads.assert_not_called()
