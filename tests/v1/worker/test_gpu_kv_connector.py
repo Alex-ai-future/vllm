@@ -33,6 +33,7 @@ def _make_connector(
     backend.supports_transfer_polling = polls
     backend.handle_preemptions.side_effect = lambda _: events.append("handle")
     backend.bind_connector_metadata.side_effect = lambda _: events.append("bind")
+    backend.submit_loads_before_forward.side_effect = lambda: events.append("pre_loads")
     backend.start_load_kv.side_effect = lambda *_args, **_kwargs: events.append("start")
     backend.wait_for_save.side_effect = lambda: events.append("wait")
 
@@ -95,11 +96,21 @@ def test_load_start_phase(
     connector.handle_preemptions(output)
     connector.pre_forward(output, input_batch, attn_metadata=attn_metadata)
     assert events == (
-        ["handle", "bind", "start"] if has_sync_kv_loads else ["handle", "bind"]
+        ["handle", "bind", "pre_loads", "start"]
+        if has_sync_kv_loads
+        else ["handle", "bind", "pre_loads"]
     )
 
     connector.post_forward(set())
-    assert events == ["handle", "bind", "start", "wait", "results", "clear"]
+    assert events == [
+        "handle",
+        "bind",
+        "pre_loads",
+        "start",
+        "wait",
+        "results",
+        "clear",
+    ]
 
     start_load_kv = connector.kv_connector.start_load_kv
     assert isinstance(start_load_kv, Mock)
@@ -126,7 +137,15 @@ def test_no_forward_starts_deferred_load_once(monkeypatch: pytest.MonkeyPatch):
     connector.handle_preemptions(output)
     connector.no_forward(output)
 
-    assert events == ["handle", "bind", "start", "wait", "results", "clear"]
+    assert events == [
+        "handle",
+        "bind",
+        "pre_loads",
+        "start",
+        "wait",
+        "results",
+        "clear",
+    ]
 
 
 def test_deferred_finalize_collects_results_before_saving(
@@ -142,10 +161,18 @@ def test_deferred_finalize_collects_results_before_saving(
     connector.pre_forward(output)
 
     connector.post_forward(set(), defer_finalize=True)
-    assert events == ["handle", "bind", "start", "results"]
+    assert events == ["handle", "bind", "pre_loads", "start", "results"]
 
     connector.finalize_step()
-    assert events == ["handle", "bind", "start", "results", "wait", "clear"]
+    assert events == [
+        "handle",
+        "bind",
+        "pre_loads",
+        "start",
+        "results",
+        "wait",
+        "clear",
+    ]
 
 
 def _polling_connector(
@@ -587,7 +614,9 @@ def test_runner_drains_preempted_saves_before_reusing_pages(
     else:
         runner.execute_model(output)
     if not num_tokens and not disabled:
-        expected_events.extend(["bind", "start", "wait", "results", "clear"])
+        expected_events.extend(
+            ["bind", "pre_loads", "start", "wait", "results", "clear"]
+        )
     assert events == expected_events
     handle_preemptions = connector.kv_connector.handle_preemptions
     assert isinstance(handle_preemptions, Mock)

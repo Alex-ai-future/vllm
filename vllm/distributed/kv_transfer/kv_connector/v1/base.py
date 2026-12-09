@@ -27,6 +27,8 @@ The class provides the following primitives:
         handle_preemptions() - called for handling preempted requests
             or request evicted blocks before they are overwritten
 
+        submit_loads_before_forward() - submit this step's loads before
+            the forward. Default no-op.
         start_load_kv() - starts loading all KVs (maybe async)
         wait_for_layer_load() - blocks until layer i load is done
 
@@ -421,11 +423,24 @@ class KVConnectorBase_V1(ABC):
         """
         return
 
+    def submit_loads_before_forward(self) -> None:
+        """Submit this step's KV loads before the model forward.
+
+        The runner calls this from pre_forward after `bind_connector_metadata`,
+        on every step. The default does nothing: loads stay in `start_load_kv`,
+        which runs before the forward only when the step has synchronous loads.
+        An override must not submit those same loads again from bind or
+        `start_load_kv`. Asynchronous loads must not block.
+        """
+        return
+
     @abstractmethod
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs: Any) -> None:
         """Start loading the KV cache from the connector to vLLM's paged
         KV buffer. Loads required by the current forward start before it;
         independent asynchronous loads may start after it is submitted.
+        Connectors that submit asynchronous loads before the forward do that
+        in `submit_loads_before_forward` instead of here.
 
         Args:
             forward_context (ForwardContext): the forward context.

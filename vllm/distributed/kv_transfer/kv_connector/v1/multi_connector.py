@@ -405,6 +405,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             )
         return found[0][1] if found else None
 
+    def submit_loads_before_forward(self) -> None:
+        for c in self._connectors:
+            c.submit_loads_before_forward()
+
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         for c in self._connectors:
             c.start_load_kv(forward_context, **kwargs)

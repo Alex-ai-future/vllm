@@ -43,6 +43,9 @@ class FakeKVTransferBackend:
     def bind_connector_metadata(self, metadata: object) -> None:
         self.events.append("bind_metadata")
 
+    def submit_loads_before_forward(self) -> None:
+        self.events.append("pre_loads")
+
     def start_load_kv(self, context: object, **kwargs: Any) -> None:
         self.events.append("start_load")
         self.load_calls.append((context, kwargs))
@@ -124,7 +127,7 @@ def test_cpu_kv_connector_preserves_transfer_phase_order(
     connector.finish_forward()
     output = connector.post_forward({"finished"})
 
-    expected = ["handle_preemptions", "bind_metadata"]
+    expected = ["handle_preemptions", "bind_metadata", "pre_loads"]
     if sync_load:
         expected.append("start_load")
     expected.append("finish_forward")
@@ -165,6 +168,7 @@ def test_cpu_kv_connector_empty_step_does_not_reuse_batch_inputs(
     assert events == [
         "handle_preemptions",
         "bind_metadata",
+        "pre_loads",
         "finish_forward",
         "start_load",
         "wait_for_save",

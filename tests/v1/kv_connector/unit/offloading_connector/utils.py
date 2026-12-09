@@ -654,6 +654,7 @@ class RequestRunner:
             self.worker_connector.handle_preemptions(kv_connector_metadata)
 
             self.worker_connector.bind_connector_metadata(kv_connector_metadata)
+            self.worker_connector.submit_loads_before_forward()
             self.worker_connector.start_load_kv(self._dummy_ctx)
 
             if complete_transfers:
