@@ -923,7 +923,11 @@ def test_a_flush_makes_compute_wait_on_the_device_and_not_the_host():
 
 
 def test_the_flush_copy_goes_out_before_the_background_ones():
-    """A flush copy must not queue behind work submitted earlier."""
+    """A flush copy must not queue behind work submitted earlier.
+
+    Background copies are submitted before the fence. The fence names the
+    flush jobs, so those copies stay off the wait.
+    """
     worker, _ = _make_worker(_kv_cache_config(1))
     worker.prepare_store_kv(_store_metadata(60))
     metadata = _store_metadata(61)
@@ -934,6 +938,13 @@ def test_the_flush_copy_goes_out_before_the_background_ones():
     assert worker.worker is not None
     submitted = [c.args[0] for c in worker.worker.submit_store.call_args_list]
     assert submitted == [61, 60]
+    # `assert success` records a __bool__ on the mock return value.
+    order = [
+        name
+        for name in (call[0] for call in worker.worker.mock_calls)
+        if not name.endswith(".__bool__")
+    ]
+    assert order == ["submit_store", "submit_store", "make_compute_wait"]
 
 
 def test_no_flush_submits_the_deferred_stores_without_a_wait():

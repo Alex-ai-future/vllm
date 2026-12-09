@@ -261,15 +261,14 @@ class OffloadingConnectorWorker:
                 job for job in deferred if job[0] not in jobs_to_flush
             ]
 
-            # Submit the flush copies before the unflushed ones, so they do not
-            # queue behind transfers that may overlap this step's forward.
+            # Flush copies go out first, so they do not queue behind transfers
+            # that may overlap this step's forward. The fence names those jobs,
+            # so the background copies stay off the wait.
             for job in flushed + flushed_deferred:
                 self._submit_store(job)
-            # This step's forward waits for the copies on the device, so the
-            # host does not sleep here.
-            self.worker.make_compute_wait(jobs_to_flush)
             for job in unflushed_deferred:
                 self._submit_store(job)
+            self.worker.make_compute_wait(jobs_to_flush)
         else:
             for job in deferred:
                 self._submit_store(job)

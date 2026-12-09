@@ -378,6 +378,21 @@ def test_submit_failure_still_fences_wait_and_next_submission() -> None:
     assert next_stream.waited_for == [failed_stream]
 
 
+def test_make_compute_wait_ignores_transfers_submitted_after_the_named_job() -> None:
+    """The wait is that job's end event, not the tail of the copy chain."""
+    handler = _submittable_handler()
+    _submit(handler, 1)
+    _submit(handler, 2)
+
+    handler.make_compute_wait({1})
+
+    flush, later = handler._transfers
+    assert (flush.job_id, later.job_id) == (1, 2)
+    assert flush.stream.compute_waited == 1
+    assert later.stream.compute_waited == 0
+    assert later.stream.waited_for == [flush.stream]
+
+
 def test_submit_failure_propagates_when_the_stream_cannot_be_aborted() -> None:
     """Without a usable end state the in-flight copies cannot be bounded.
 
