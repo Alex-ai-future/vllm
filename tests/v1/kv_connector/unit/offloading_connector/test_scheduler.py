@@ -7242,6 +7242,16 @@ def test_stale_sliding_window_block_after_cache_reset(
         expected_flushed=(1, 2, 3),
     )
 
+    # Position 0 was stored, then left the window. That prefix cell is
+    # already empty. Reset only rewinds the store cursor.
+    status = runner.connector_scheduler._req_status["0"]
+    block_ids = status.group_states[0].block_ids
+    core_ids = runner.scheduler.kv_cache_manager.get_block_ids("0")[0]
+    assert any(bid == 0 for bid in core_ids)
+    for j, held in enumerate(core_ids):
+        if j < len(block_ids) and held == 0:
+            assert block_ids[j] == 0
+
     # The GPU prefix cache is busy, but the connector cache is still reset.
     runner.scheduler.reset_prefix_cache(reset_connector=True)
 
@@ -7261,9 +7271,11 @@ def test_stale_sliding_window_block_after_cache_reset(
 def test_reset_cache_before_binding_the_kv_cache_manager(
     request_runner, sliding_window: bool
 ):
-    """A scheduler connector that was never bound to a KV cache manager can
-    still reset a full-attention cache, but a sliding-window reset needs the
-    scheduler's block ids and fails before it resets the manager.
+    """Reset only rewinds store progress and evicts the manager cache.
+
+    It does not read the scheduler block table, so a connector that was never
+    bound can reset both full-attention and sliding-window caches. The
+    schedule path, not reset, drops ids the scheduler has released.
     """
     block_size = 4
     spec_kwargs = dict(num_kv_heads=1, head_size=1, dtype=torch.float32)
@@ -7296,13 +7308,8 @@ def test_reset_cache_before_binding_the_kv_cache_manager(
     manager.complete_store([key], req_context, trigger=StoreTrigger.ON_COMPUTE)
     assert manager.lookup(key, req_context) is LookupResult.HIT
 
-    if sliding_window:
-        with pytest.raises(AssertionError, match="bind_core_block_ids"):
-            connector.reset_cache()
-        assert manager.lookup(key, req_context) is LookupResult.HIT
-    else:
-        assert connector.reset_cache()
-        assert manager.lookup(key, req_context) is LookupResult.MISS
+    assert connector.reset_cache()
+    assert manager.lookup(key, req_context) is LookupResult.MISS
 
 
 @pytest.mark.parametrize("reset_running_requests", [False, True])
@@ -7310,9 +7317,9 @@ def test_reset_cache_before_binding_the_kv_cache_manager(
 def test_sliding_window_cache_reset_next_to_full_attention(
     request_runner, async_scheduling: bool, reset_running_requests: bool
 ):
-    """A cache reset takes the sliding-window ids from the scheduler's table
-    of that group, not the full-attention one, and a preempted request whose
-    table was freed restarts cleanly.
+    """A preempted request restarts from a cleared block list. A request that
+    keeps running re-stores sliding-window blocks still held when the cursor
+    rewound. Slots released before that rewind are already empty.
     """
     block_size = 4
     spec_kwargs = dict(num_kv_heads=1, head_size=1, dtype=torch.float32)
@@ -7350,8 +7357,8 @@ def test_sliding_window_cache_reset_next_to_full_attention(
         # The request is recomputed into fresh blocks and stored again.
         expected_stored: tuple[int | tuple[int, int], ...] = (0, 1, 2, 3)
     else:
-        # Only sliding-window blocks the request still holds are stored.
-        # With async scheduling, offset 1 is freed one step later.
+        # Only sliding-window blocks still held when the cursor rewound are
+        # stored. With async scheduling, offset 1 is freed one step later.
         live = (1, 2, 3) if async_scheduling else (2, 3)
         expected_stored = tuple((0, i) for i in range(4)) + tuple((1, i) for i in live)
     runner.run(

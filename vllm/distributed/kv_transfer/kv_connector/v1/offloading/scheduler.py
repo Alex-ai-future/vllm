@@ -1582,8 +1582,9 @@ class OffloadingConnectorScheduler:
         # [first pending chunk * bsf, end) need checking, where the first
         # pending chunk is the lowest over the handlers and end is the
         # pre-extend length: earlier positions were already offloaded, later
-        # ones are fresh allocations from this step. Positions past the
-        # request's offload token limit are never stored, unless a streaming
+        # ones are fresh allocations from this step. That stored prefix is
+        # cleared afterwards where the scheduler has released it. Positions past
+        # the request's offload token limit are never stored, unless a streaming
         # update raises the limit of a resumable request.
         if (
             self._sliding_window_groups
@@ -1619,6 +1620,53 @@ class OffloadingConnectorScheduler:
                             in self._current_batch_write_candidate_block_ids
                         ):
                             group_state.block_ids[j] = 0
+
+        # Slots behind the store cursor are not read until reset rewinds it.
+        # Clear them once the scheduler has released the block. The pending
+        # range above still keeps a block until it is reused.
+        self._clear_released_sliding_window_block_ids()
+
+    def _clear_released_sliding_window_block_ids(self) -> None:
+        """Drop stored sliding-window ids the scheduler no longer holds.
+
+        Only the prefix behind `first_live_chunk_idx` is updated. That index
+        already steps back to a final SWA tail that will be stored again.
+        An empty scheduler table means the request is not in the manager, so
+        it is left alone. A connector built without `bind_core_block_ids`
+        keeps the write-candidate scan above.
+        """
+        core_block_ids = self._core_block_ids
+        if (
+            core_block_ids is None
+            or not self._sliding_window_groups
+            or not self._req_status
+        ):
+            return
+        blocks_per_chunk = self.config.blocks_per_chunk
+        for req_id, status in self._req_status.items():
+            core_ids = core_block_ids(req_id)
+            for config_group_idx in self._sliding_window_groups:
+                group_config = self.config.kv_group_configs[config_group_idx]
+                ids = core_ids[group_config.group_idx]
+                if not ids:
+                    continue
+                block_ids = status.group_states[config_group_idx].block_ids
+                first_live_idxs = (
+                    handler.first_live_chunk_idx(status, config_group_idx)
+                    for handler in self._store_handlers.values()
+                )
+                prefix_end = min(
+                    min(
+                        (idx for idx in first_live_idxs if idx is not None),
+                        default=0,
+                    )
+                    * blocks_per_chunk,
+                    len(block_ids),
+                    len(ids),
+                )
+                for j in range(prefix_end):
+                    if ids[j] == 0:
+                        block_ids[j] = 0
 
     def _track_store_job(
         self,
@@ -2083,21 +2131,14 @@ class OffloadingConnectorScheduler:
         assert not self._current_batch_load_jobs
         assert not self._current_batch_sync_loads
         assert not self._current_batch_write_candidate_block_ids
-        # Checked before anything is reset, so an unbound scheduler fails
-        # without leaving the manager and request state half reset.
-        core_block_ids = self._core_block_ids
-        if self._sliding_window_groups:
-            assert core_block_ids is not None, "bind_core_block_ids was not called"
 
         # Held for the whole reset. manager.reset_cache() drains tiers by
         # polling them itself, so a tier-poll thread locked out here loses
         # nothing; it simply skips rounds until the reset completes.
         with self._manager_locked():
-            self._reset_cache(core_block_ids)
+            self._reset_cache()
 
-    def _reset_cache(
-        self, core_block_ids: Callable[[ReqId], tuple[list[int], ...]] | None
-    ) -> None:
+    def _reset_cache(self) -> None:
         # Flush all in-flight jobs
         self._current_batch_jobs_to_flush.update(self._job_statuses.keys())
 
@@ -2110,23 +2151,12 @@ class OffloadingConnectorScheduler:
         # Reset offloading manager cache
         self.manager.reset_cache()
 
-        for req_id, status in self._req_status.items():
+        for status in self._req_status.values():
             status.transfer_jobs.clear()
             status.partial_tail_boundary = None
-            # The ON_COMPUTE store handler restarts from chunk 0 below.
-            # Sliding-window blocks before its progress may have been freed and
-            # reused without being zeroed, so take the scheduler's ids.
-            if self._sliding_window_groups:
-                # reset_cache checked the binding before anything was reset.
-                assert core_block_ids is not None
-                core_ids = core_block_ids(req_id)
-                for config_group_idx in self._sliding_window_groups:
-                    group_config = self.config.kv_group_configs[config_group_idx]
-                    ids = core_ids[group_config.group_idx]
-                    block_ids = status.group_states[config_group_idx].block_ids
-                    block_ids[:] = [
-                        ids[j] if j < len(ids) else 0 for j in range(len(block_ids))
-                    ]
+            # handler.reset() below restarts ON_COMPUTE stores from chunk 0.
+            # Slots the scheduler has released are already 0; see
+            # _clear_released_sliding_window_block_ids.
 
         # Discard jobs and save job_counter to be able to discard worker responses
         self._stale_job_threshold = self._job_counter
