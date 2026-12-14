@@ -419,8 +419,12 @@ def _make_partial_tail_scheduler(
     manager: OffloadingManager | None = None,
     change_config: Callable[[SchedulerOffloadConfig], SchedulerOffloadConfig]
     | None = None,
+    blocks_per_chunk: int = 1,
 ) -> OffloadingConnectorScheduler:
-    vllm_config = _make_vllm_config(extra_config={"self_describing_kv_events": True})
+    extra_config: dict[str, Any] = {"self_describing_kv_events": True}
+    if blocks_per_chunk != 1:
+        extra_config["blocks_per_chunk"] = blocks_per_chunk
+    vllm_config = _make_vllm_config(extra_config=extra_config)
     vllm_config.cache_config.prefix_match_unit = None if recurrent_only else 4
     vllm_config.speculative_config = None
     vllm_config.num_hash_lookahead_tokens = 0

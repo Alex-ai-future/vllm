@@ -112,22 +112,36 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                 if not store_output.keys_to_store:
                     continue
 
+                blocks_per_chunk = self._config.blocks_per_chunk
+                end_block = boundary // group_config.tokens_per_block
+                start_block = end_block - blocks_per_chunk
+                if start_block < 0:
+                    continue
+                # The handed-off block is the chunk's last slot. Earlier slots
+                # come from the request table so the chunk file is complete.
+                table = req_status.group_states[config_group_idx].block_ids
+                chunk_block_ids: list[int] = []
+                for block_idx in range(start_block, end_block):
+                    if block_idx == end_block - 1:
+                        chunk_block_ids.append(block_id)
+                    elif block_idx < len(table):
+                        chunk_block_ids.append(table[block_idx])
+                    else:
+                        chunk_block_ids.append(0)
                 group_sizes = [0] * num_groups
-                group_sizes[config_group_idx] = 1
+                group_sizes[config_group_idx] = blocks_per_chunk
                 block_indices = [0] * num_groups
-                block_indices[config_group_idx] = (
-                    boundary // group_config.tokens_per_block - 1
-                )
+                block_indices[config_group_idx] = start_block
                 sink.add_job(
                     req_id,
                     [key],
                     GPULoadStoreSpec(
-                        [block_id],
+                        chunk_block_ids,
                         group_sizes=group_sizes,
                         block_indices=block_indices,
                     ),
                     store_output.store_spec,
-                    fenced_block_ids=[block_id],
+                    fenced_block_ids=[bid for bid in chunk_block_ids if bid],
                 )
                 self._events_tracker.record_store(
                     req,
