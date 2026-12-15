@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import logging
 import random
+import threading
 import time
 import uuid
 from collections import deque
@@ -59,6 +60,7 @@ class FakeCopyStream(CopyStream):
         self.elapsed_called = False
         self.waited_compute = 0
         self.compute_waited = 0
+        self.compute_waiting = False
         self.waited_for: list[FakeCopyStream] = []
         self.aborted = 0
         self.abort_error: Exception | None = None
@@ -70,6 +72,7 @@ class FakeCopyStream(CopyStream):
 
     def make_compute_wait(self) -> None:
         self.compute_waited += 1
+        self.compute_waiting = True
 
     def wait_for(self, previous: CopyStream) -> None:
         assert isinstance(previous, FakeCopyStream)
@@ -81,6 +84,7 @@ class FakeCopyStream(CopyStream):
 
     def abort(self) -> None:
         self.aborted += 1
+        self.compute_waiting = False
         if self.abort_error is not None:
             raise self.abort_error
 
@@ -319,6 +323,7 @@ def test_handler_shutdown_skips_transfers_after_event_sync_failure() -> None:
     handler._stream_pool = [MagicMock()]
     handler._buffer_pool = [MagicMock()]
     handler._fatal = None
+    handler._lock = threading.RLock()
 
     with pytest.raises(RuntimeError, match="device lost"):
         handler.shutdown()
@@ -341,6 +346,8 @@ def _bare_handler(device_to_cpu: bool = True):
     handler._engine = FakeCopyEngine()
     handler._fatal = None
     handler._quarantined = []
+    handler._transfer_timeout_s = 30.0
+    handler._lock = threading.RLock()
     return handler
 
 
@@ -378,6 +385,7 @@ def test_fatal_submit_error_disables_the_direction() -> None:
     handler._stream_pool = [stream]
 
     assert _submit(handler, 7) is True
+    assert stream.aborted == 1
     assert handler.get_finished() == [
         TransferResult(job_id=7, success=False, fatal=True)
     ]
@@ -521,7 +529,39 @@ def test_fatal_sync_load_fails_before_forward_without_a_host_wait() -> None:
 
     assert stream.synchronized == 0
     assert stream.compute_waited == 0
+    assert stream.aborted == 1
     assert cpu_worker._expedited_load_handler._fatal is not None
+
+
+def test_sync_load_delayed_timeout_raises_in_get_finished() -> None:
+    """A sync load timeout reported only by synchronize is raised before it
+    can be reported as a completed load."""
+    cpu_worker, stream = _cpu_worker_for_sync_load()
+    connector = _connector_for_sync_load(cpu_worker)
+    connector.start_kv_transfers(_sync_load_metadata(7))
+    assert stream.compute_waited == 1
+
+    stream.ready = True
+    stream.synchronize_error = TimeoutError("peer stalled")
+
+    with pytest.raises(TimeoutError, match="peer stalled"):
+        connector.get_finished(set())
+    assert stream.synchronized == 1
+
+
+def test_sync_load_delayed_failure_raises_in_get_finished() -> None:
+    """A sync load failure surfaced by synchronize fails its job instead of
+    returning success."""
+    cpu_worker, stream = _cpu_worker_for_sync_load()
+    connector = _connector_for_sync_load(cpu_worker)
+    connector.start_kv_transfers(_sync_load_metadata(7))
+
+    stream.ready = True
+    stream.synchronize_error = RuntimeError("device lost")
+
+    with pytest.raises(RuntimeError, match="sync load job 7 failed"):
+        connector.get_finished(set())
+    assert stream.synchronized == 1
 
 
 def test_fatal_store_direction_reports_its_jobs_failed() -> None:
@@ -730,13 +770,182 @@ def test_submit_contains_non_runtime_errors() -> None:
     handler._stream_pool = [stream]
 
     assert _submit(handler, 7) is True
-    assert stream.aborted == 0
+    assert stream.aborted == 1
     with pytest.raises(AttributeError, match="no such op"):
         handler.get_finished()
     assert _submit(handler, 8) is False
     with pytest.raises(AttributeError, match="no such op"):
         handler.shutdown()
     assert handler._transfers
+
+
+def test_get_finished_synchronizes_a_completed_transfer() -> None:
+    """Once done() reports completion, get_finished synchronizes without
+    waiting on the copy, so a completed transfer still succeeds."""
+    handler = _submittable_handler()
+    stream = FakeCopyStream()
+    handler._stream_pool = [stream]
+
+    assert _submit(handler, 7) is True
+    stream.ready = True
+
+    results = handler.get_finished()
+
+    assert [(r.job_id, r.success) for r in results] == [(7, True)]
+    assert stream.synchronized == 1
+    assert not handler._transfers
+    assert not handler._job_transfers
+
+
+def test_get_finished_reports_runtime_error_from_synchronize() -> None:
+    """An error done() did not report is caught by synchronize after done and
+    fails the job without disabling the direction."""
+    handler = _submittable_handler()
+    stream = FakeCopyStream()
+    stream.synchronize_error = RuntimeError("device lost")
+    handler._stream_pool = [stream]
+
+    assert _submit(handler, 7) is True
+    stream.ready = True
+
+    results = handler.get_finished()
+
+    assert [(r.job_id, r.success) for r in results] == [(7, False)]
+    assert stream.synchronized == 1
+    assert handler._fatal is None
+    assert not handler._transfers
+    assert not handler._job_transfers
+
+
+def test_get_finished_reports_delayed_timeout_on_load_as_fatal() -> None:
+    """A timeout that only synchronize reports is fatal on a load."""
+    handler = _submittable_handler(device_to_cpu=False)
+    stream = FakeCopyStream()
+    stream.synchronize_error = TimeoutError("peer stalled")
+    handler._stream_pool = [stream]
+
+    assert _submit(handler, 7) is True
+    stream.ready = True
+
+    with pytest.raises(TimeoutError, match="peer stalled"):
+        handler.get_finished()
+    assert stream.synchronized == 1
+    assert handler._fatal is not None
+    assert _submit(handler, 8) is False
+    with pytest.raises(TimeoutError, match="peer stalled"):
+        handler.shutdown()
+
+
+def test_get_finished_reports_delayed_timeout_on_store_as_fatal() -> None:
+    """A timeout that only synchronize reports drains a store as fatal and
+    quarantines its memory."""
+    handler = _submittable_handler(device_to_cpu=True)
+    stream = FakeCopyStream()
+    stream.synchronize_error = TimeoutError("peer stalled")
+    handler._stream_pool = [stream]
+
+    assert _submit(handler, 7) is True
+    stream.ready = True
+
+    assert handler.get_finished() == [
+        TransferResult(job_id=7, success=False, fatal=True)
+    ]
+    assert stream.synchronized == 1
+    assert handler._fatal is not None
+    assert len(handler._quarantined) == 1
+    assert not handler._transfers
+    assert not handler._job_transfers
+    assert _submit(handler, 8) is False
+
+
+def test_watchdog_abandons_load_and_disables_direction() -> None:
+    """The offloading watchdog times out a stuck load without a core poll,
+    releases the compute wait, and refuses future work."""
+    handler = _submittable_handler(device_to_cpu=False)
+    handler._transfer_timeout_s = 0.0
+    stream = FakeCopyStream()
+    handler._stream_pool = [stream]
+
+    assert _submit(handler, 7) is True
+    handler.make_compute_wait({7})
+    assert stream.compute_waiting
+
+    handler.abandon_expired()
+
+    assert stream.aborted == 1
+    assert not stream.compute_waiting
+    assert handler._fatal is not None
+    with pytest.raises(TimeoutError, match="timed out"):
+        handler.get_finished()
+    assert _submit(handler, 8) is False
+
+
+def test_watchdog_abandons_store_and_releases_compute_wait() -> None:
+    """A timed-out store releases its compute wait and reports fatal."""
+    handler = _submittable_handler(device_to_cpu=True)
+    handler._transfer_timeout_s = 0.0
+    stream = FakeCopyStream()
+    handler._stream_pool = [stream]
+
+    assert _submit(handler, 7) is True
+    handler.make_compute_wait({7})
+    assert stream.compute_waiting
+
+    handler.abandon_expired()
+
+    assert stream.aborted == 1
+    assert not stream.compute_waiting
+    assert handler.get_finished() == [
+        TransferResult(job_id=7, success=False, fatal=True)
+    ]
+    assert len(handler._quarantined) == 1
+    assert _submit(handler, 8) is False
+
+
+def test_timeout_abandons_load_and_releases_compute_wait() -> None:
+    """A transfer still running past its deadline fails fatally; abort releases
+    the compute wait without a host synchronize."""
+    handler = _submittable_handler(device_to_cpu=False)
+    handler._transfer_timeout_s = 0.0
+    stream = FakeCopyStream()
+    handler._stream_pool = [stream]
+
+    assert _submit(handler, 7) is True
+    handler.make_compute_wait({7})
+    assert stream.compute_waiting
+
+    with pytest.raises(TimeoutError, match="timed out"):
+        handler.get_finished()
+
+    assert stream.aborted == 1
+    assert not stream.compute_waiting
+    assert stream.synchronized == 0
+    assert _submit(handler, 8) is False
+
+
+def test_timeout_abandons_store_and_releases_compute_wait() -> None:
+    """A store past its deadline drains as fatal and releases the compute
+    wait it had fenced."""
+    handler = _submittable_handler(device_to_cpu=True)
+    handler._transfer_timeout_s = 0.0
+    stream = FakeCopyStream()
+    handler._stream_pool = [stream]
+
+    assert _submit(handler, 7) is True
+    handler.make_compute_wait({7})
+    assert stream.compute_waiting
+
+    assert handler.get_finished() == [
+        TransferResult(job_id=7, success=False, fatal=True)
+    ]
+
+    assert stream.aborted == 1
+    assert not stream.compute_waiting
+    assert stream.synchronized == 0
+    assert len(handler._quarantined) == 1
+    assert not handler._transfers
+    assert not handler._job_transfers
+    assert _submit(handler, 8) is False
 
 
 @pytest.mark.parametrize("device_sync_fails", [False, True])

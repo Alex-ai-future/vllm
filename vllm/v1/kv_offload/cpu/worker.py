@@ -8,6 +8,9 @@ the endpoint's runtime, the endpoint owns pinned host allocation, and
 `shutdown()` synchronizes the device once before releasing the endpoint.
 """
 
+import functools
+import threading
+import time
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -34,6 +37,21 @@ if TYPE_CHECKING:
     from vllm.v1.kv_offload.cpu.endpoints.base import CPUEndpoint
 
 logger = init_logger(__name__)
+
+# A transfer that has not completed after this long is abandoned. The copy may
+# still be touching memory, so its direction is fatal and shutdown stays away
+# from device-wide synchronization.
+_TRANSFER_TIMEOUT_S = 30.0
+_TIMEOUT_POLL_S = 0.05
+
+
+def _with_handler_lock(method):
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
 
 
 def compute_sub_block_ptrs(
@@ -143,6 +161,7 @@ class Transfer:
     num_bytes: int
     batch: CopyBatch
     failed: bool = False
+    deadline: float | None = None
 
 
 class CopyPlanner:
@@ -458,6 +477,8 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         # Transfers whose memory is quarantined after a fatal error. Their
         # streams and batches must stay alive until the process exits.
         self._quarantined: list[Transfer] = []
+        self._transfer_timeout_s = _TRANSFER_TIMEOUT_S
+        self._lock = threading.RLock()
 
     @property
     def _direction_name(self) -> str:
@@ -466,6 +487,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
     def _mark_fatal(self, error: Exception) -> None:
         self._fatal = self._fatal or error
 
+    @_with_handler_lock
     def transfer_async(
         self,
         job_id: int,
@@ -524,6 +546,10 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             )
             self._mark_fatal(e)
             failed = True
+            # Complete the stream's end state so a compute wait ordered after
+            # this transfer cannot hang on an event the failed submit left
+            # unrecorded.
+            stream.abort()
 
         transfer = Transfer(
             job_id=job_id,
@@ -531,6 +557,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             num_bytes=0 if failed else num_transfer_bytes,
             batch=batch,
             failed=failed,
+            deadline=time.monotonic() + self._transfer_timeout_s,
         )
         self._job_transfers[job_id] = transfer
         self._transfers.append(transfer)
@@ -538,6 +565,53 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         # success
         return True
 
+    def _abort_stream(self, transfer: Transfer) -> None:
+        """Abort a failed transfer so a queued compute wait can complete."""
+        try:
+            transfer.stream.abort()
+        except Exception as e:
+            logger.exception(
+                "KV offload %s transfer for job %d failed while aborting",
+                self._direction_name,
+                transfer.job_id,
+            )
+            self._mark_fatal(e)
+
+    def _timed_out(self, transfer: Transfer) -> bool:
+        deadline = transfer.deadline
+        return isinstance(deadline, (int, float)) and time.monotonic() >= deadline
+
+    def _abandon_timed_out(self, transfer: Transfer) -> None:
+        error = TimeoutError(
+            f"KV offload {self._direction_name} transfer for job "
+            f"{transfer.job_id} timed out"
+        )
+        logger.error(
+            "KV offload %s transfer for job %d timed out after %.3fs",
+            self._direction_name,
+            transfer.job_id,
+            self._transfer_timeout_s,
+        )
+        transfer.failed = True
+        transfer.num_bytes = 0
+        self._mark_fatal(error)
+        self._abort_stream(transfer)
+
+    @_with_handler_lock
+    def abandon_expired(self) -> None:
+        """Abandon transfers past their deadline, releasing any compute wait.
+
+        Called by the worker's watchdog thread so a stuck copy cannot leave
+        the compute stream waiting forever, even without a polling call.
+        """
+        for transfer in self._transfers:
+            if transfer.failed:
+                continue
+            deadline = transfer.deadline
+            if isinstance(deadline, (int, float)) and time.monotonic() >= deadline:
+                self._abandon_timed_out(transfer)
+
+    @_with_handler_lock
     def get_finished(self) -> list[TransferResult]:
         # A fatal load may still write device blocks. Completing it would let
         # the scheduler reuse them, so the direction is terminal instead.
@@ -560,7 +634,14 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                 continue
             try:
                 if not transfer.stream.done():
+                    if not transfer.failed and self._timed_out(transfer):
+                        self._abandon_timed_out(transfer)
+                        continue
                     break
+                # Done means the event has completed, so synchronize does not
+                # wait for the copy. It still surfaces errors that the backend
+                # reports only from a synchronous completion call.
+                transfer.stream.synchronize()
             except RuntimeError:
                 logger.exception(
                     "KV offload %s transfer failed for job %d while polling "
@@ -570,6 +651,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                 )
                 self._transfers.popleft()
                 self._job_transfers.pop(transfer.job_id, None)
+                self._abort_stream(transfer)
                 results.append(TransferResult(job_id=transfer.job_id, success=False))
                 continue
             except Exception as e:
@@ -580,6 +662,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                     transfer.job_id,
                 )
                 self._mark_fatal(e)
+                self._abort_stream(transfer)
                 continue
 
             self._transfers.popleft()
@@ -607,6 +690,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             self._buffer_pool.append(transfer.batch)
         return results
 
+    @_with_handler_lock
     def make_compute_wait(self, job_ids: set[int]) -> None:
         """Make the compute stream wait for this handler's newest job.
 
@@ -636,6 +720,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                 transfer.stream.make_compute_wait()
                 return
 
+    @_with_handler_lock
     def shutdown(self) -> None:
         """Drain this direction and release its transfer-side resources."""
         if self._fatal is not None:
@@ -698,6 +783,45 @@ class CPUOffloadingWorker(OffloadingWorker):
         self._load_handler = make_handler(device_to_cpu=False)
         # Own stream, so expedited loads do not queue behind regular loads.
         self._expedited_load_handler = make_handler(device_to_cpu=False)
+        try:
+            self._watchdog_device = torch.accelerator.current_device_index()
+        except Exception:
+            self._watchdog_device = None
+        self._timeout_stop = threading.Event()
+        self._timeout_thread = threading.Thread(
+            target=self._timeout_watchdog,
+            name="cpu-offload-timeout",
+            daemon=True,
+        )
+        self._timeout_thread.start()
+
+    def _timeout_watchdog(self) -> None:
+        if self._watchdog_device is not None:
+            try:
+                torch.accelerator.set_device_index(self._watchdog_device)
+            except Exception:
+                logger.warning(
+                    "Could not set the CPUEndpoint watchdog device", exc_info=True
+                )
+        handlers = (
+            self._store_handler,
+            self._load_handler,
+            self._expedited_load_handler,
+        )
+        while not self._timeout_stop.wait(_TIMEOUT_POLL_S):
+            for handler in handlers:
+                try:
+                    handler.abandon_expired()
+                except Exception:
+                    logger.exception("CPU offload timeout watchdog failed")
+
+    def _stop_timeout_watchdog(self) -> None:
+        stop = getattr(self, "_timeout_stop", None)
+        thread = getattr(self, "_timeout_thread", None)
+        if stop is not None:
+            stop.set()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
 
     def start_deferred_setup(self) -> None:
         self._endpoint.start()
@@ -737,6 +861,7 @@ class CPUOffloadingWorker(OffloadingWorker):
         self._expedited_load_handler.make_compute_wait(job_ids)
 
     def shutdown(self) -> None:
+        self._stop_timeout_watchdog()
         # Host setup must finish before the rows it touches are released.
         self._endpoint.stop()
         handler_failed = False
