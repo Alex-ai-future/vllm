@@ -800,7 +800,7 @@ class OffloadingWorker(ABC):
         """Order the compute work submitted next after these transfers end.
 
         A load the mechanism has already given up on raises here, before that
-        ordering.
+        ordering. This does not wait for the copy.
         """
 
     def start_deferred_setup(self) -> None:
