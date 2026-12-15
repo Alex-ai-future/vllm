@@ -608,15 +608,11 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         return results
 
     def wait(self, job_ids: set[int]):
-        matched = False
         for job_id in job_ids:
             transfer = self._job_transfers.get(job_id)
             if transfer is None:
                 continue
-            matched = True
             if self._fatal is not None:
-                transfer.failed = True
-                transfer.num_bytes = 0
                 continue
             try:
                 transfer.stream.synchronize()
@@ -641,8 +637,25 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                 self._mark_fatal(e)
                 transfer.failed = True
                 transfer.num_bytes = 0
-        # A fatal load must fail its wait before the request runs on unloaded
-        # KV. A fatal store only loses cache data, so its jobs drain instead.
+        self.raise_fatal_loads(job_ids)
+
+    def raise_fatal_loads(self, job_ids: set[int]) -> None:
+        """Raise a fatal load without waiting for its copy.
+
+        A load the mechanism has already given up on may still write its
+        blocks. `wait` calls this after synchronizing, which can be what
+        first discovers the failure. A fatal store only loses cache data,
+        so it is marked failed and left to drain.
+        """
+        matched = False
+        for job_id in job_ids:
+            transfer = self._job_transfers.get(job_id)
+            if transfer is None:
+                continue
+            matched = True
+            if self._fatal is not None:
+                transfer.failed = True
+                transfer.num_bytes = 0
         if matched and self._fatal is not None and not self.device_to_cpu:
             raise self._fatal
 
@@ -758,6 +771,11 @@ class CPUOffloadingWorker(OffloadingWorker):
         self._store_handler.wait(job_ids)
         self._load_handler.wait(job_ids)
         self._expedited_load_handler.wait(job_ids)
+
+    def raise_fatal_loads(self, job_ids: set[int]) -> None:
+        self._store_handler.raise_fatal_loads(job_ids)
+        self._load_handler.raise_fatal_loads(job_ids)
+        self._expedited_load_handler.raise_fatal_loads(job_ids)
 
     def make_compute_wait(self, job_ids: set[int]) -> None:
         self._store_handler.make_compute_wait(job_ids)

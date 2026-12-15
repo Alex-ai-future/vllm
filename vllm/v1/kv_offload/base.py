@@ -802,6 +802,14 @@ class OffloadingWorker(ABC):
     def make_compute_wait(self, job_ids: set[int]) -> None:
         """Order the compute work submitted next after these transfers end."""
 
+    def raise_fatal_loads(self, job_ids: set[int]) -> None:
+        """Raise if one of these loads has already failed fatally.
+
+        This does not wait for the copy. A backend that can only observe
+        the failure by blocking does so from `make_compute_wait`.
+        """
+        return
+
     def start_deferred_setup(self) -> None:
         """Start setup deferred by async_init.
 

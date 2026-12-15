@@ -305,8 +305,8 @@ def test_start_kv_transfers_non_writer_still_submits_load():
 
 @pytest.mark.parametrize("sync", [False, True])
 def test_load_completion(sync: bool):
-    """Sync loads are submitted expedited and waited on, skip
-    finished_recving, and count as loads."""
+    """Sync loads are submitted expedited, fail a latched fatal error before
+    the device is ordered, skip finished_recving, and count as loads."""
     worker, _ = _make_worker(
         KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
     )
@@ -318,9 +318,12 @@ def test_load_completion(sync: bool):
     expedited = worker.worker.submit_load.call_args.kwargs.get("expedited", False)
     assert expedited == sync
     if sync:
-        worker.worker.wait.assert_called_once_with({11})
+        worker.worker.raise_fatal_loads.assert_called_once_with({11})
+        worker.worker.make_compute_wait.assert_called_once_with({11})
     else:
-        worker.worker.wait.assert_not_called()
+        worker.worker.raise_fatal_loads.assert_not_called()
+        worker.worker.make_compute_wait.assert_not_called()
+    worker.worker.wait.assert_not_called()
 
     worker.worker.get_finished.return_value = [
         TransferResult(job_id=11, success=True, transfer_size=64, transfer_time=0.5)
@@ -435,6 +438,11 @@ def test_sync_load_submit_rejected_raises():
 
     with pytest.raises(RuntimeError, match="sync load job 16 failed"):
         worker.start_kv_transfers(_load_metadata(16, sync=True))
+
+    assert worker.worker is not None
+    worker.worker.raise_fatal_loads.assert_not_called()
+    worker.worker.make_compute_wait.assert_not_called()
+    worker.worker.wait.assert_not_called()
 
 
 def test_fatal_store_is_reported_as_fatal():

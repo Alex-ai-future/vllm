@@ -323,7 +323,10 @@ class OffloadingConnectorWorker:
             self._failed_recving.add(entry.req_id)
             self._rejected_loads.add(entry.req_id)
         if sync_job_ids:
-            self.worker.wait(sync_job_ids)
+            # The device wait does not observe a failure. A fatal load may
+            # still write the blocks this step is about to read.
+            self.worker.raise_fatal_loads(sync_job_ids)
+            self.worker.make_compute_wait(sync_job_ids)
 
     def prepare_store_kv(self, metadata: OffloadingConnectorMetadata):
         for job_id, entry in metadata.store_jobs.items():

@@ -412,6 +412,116 @@ def test_fatal_poll_error_reports_fatal_and_quarantines() -> None:
     assert len(handler._transfers) == 2
 
 
+def test_raise_fatal_loads_fails_without_a_host_wait() -> None:
+    """A load the mechanism has already given up on fails before forward,
+    and that check does not synchronize the copy."""
+    handler = _bare_handler(device_to_cpu=False)
+    transfer = MagicMock()
+    transfer.failed = False
+    transfer.num_bytes = 8
+    handler._job_transfers = {7: transfer}
+    handler._fatal = TimeoutError("peer stalled")
+
+    with pytest.raises(TimeoutError, match="peer stalled"):
+        handler.raise_fatal_loads({7})
+
+    transfer.stream.synchronize.assert_not_called()
+    transfer.stream.make_compute_wait.assert_not_called()
+    assert transfer.failed
+    assert transfer.num_bytes == 0
+
+
+def _cpu_worker_for_sync_load(submit_fn=None):
+    worker = CPUOffloadingWorker.__new__(CPUOffloadingWorker)
+    worker._store_handler = _bare_handler(device_to_cpu=True)
+    worker._load_handler = _bare_handler(device_to_cpu=False)
+    expedited = _submittable_handler(submit_fn, device_to_cpu=False)
+    stream = FakeCopyStream(submit_fn)
+    expedited._stream_pool = [stream]
+    worker._expedited_load_handler = expedited
+    return worker, stream
+
+
+def _connector_for_sync_load(cpu_worker: CPUOffloadingWorker):
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+        OffloadingConnectorWorker,
+    )
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+
+    spec = MagicMock()
+    spec.replicated_layout = False
+    spec.async_init = False
+    spec.config.replicated_layout = False
+    spec.config.canonical_layout = False
+    spec.config.parallel.rank = 0
+    spec.config.parallel.local_world_size = 1
+    connector = OffloadingConnectorWorker(
+        spec=spec,
+        vllm_config=MagicMock(),
+        kv_cache_config=KVCacheConfig(
+            num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]
+        ),
+    )
+    connector.worker = cpu_worker
+    page_size = 128
+    tensor = torch.zeros(2, page_size, dtype=torch.int8)
+    connector._kv_caches = CanonicalKVCaches(
+        tensors=[CanonicalKVCacheTensor(tensor=tensor, page_size_bytes=page_size)],
+        group_data_refs=[
+            [CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page_size)]
+        ],
+    )
+    return connector
+
+
+def _sync_load_metadata(job_id: int):
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+        OffloadingConnectorMetadata,
+        TransferJob,
+    )
+
+    return OffloadingConnectorMetadata(
+        load_jobs={
+            job_id: TransferJob(
+                req_id="req",
+                src_spec=CPULoadStoreSpec([0]),
+                dst_spec=GPULoadStoreSpec([0], group_sizes=(1,), block_indices=(0,)),
+                sync=True,
+            )
+        },
+        store_jobs={},
+    )
+
+
+def test_sync_load_orders_compute_without_a_host_wait() -> None:
+    """A sync load orders the compute stream and returns before the copy ends."""
+    cpu_worker, stream = _cpu_worker_for_sync_load()
+    connector = _connector_for_sync_load(cpu_worker)
+
+    connector.start_kv_transfers(_sync_load_metadata(7))
+
+    assert stream.compute_waited == 1
+    assert stream.synchronized == 0
+    assert stream.waited_compute == 1
+
+
+def test_fatal_sync_load_fails_before_forward_without_a_host_wait() -> None:
+    """A fatal sync load fails before the forward is ordered after its copy."""
+
+    def fail_submit(batch, num_ops):
+        raise TimeoutError("peer stalled")
+
+    cpu_worker, stream = _cpu_worker_for_sync_load(fail_submit)
+    connector = _connector_for_sync_load(cpu_worker)
+
+    with pytest.raises(TimeoutError, match="peer stalled"):
+        connector.start_kv_transfers(_sync_load_metadata(7))
+
+    assert stream.synchronized == 0
+    assert stream.compute_waited == 0
+    assert cpu_worker._expedited_load_handler._fatal is not None
+
+
 def test_fatal_wait_error_disables_the_direction() -> None:
     handler = _bare_handler(device_to_cpu=False)
     transfer = MagicMock()
