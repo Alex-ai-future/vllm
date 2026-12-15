@@ -318,10 +318,8 @@ def test_load_completion(sync: bool):
     expedited = worker.worker.submit_load.call_args.kwargs.get("expedited", False)
     assert expedited == sync
     if sync:
-        worker.worker.raise_fatal_loads.assert_called_once_with({11})
         worker.worker.make_compute_wait.assert_called_once_with({11})
     else:
-        worker.worker.raise_fatal_loads.assert_not_called()
         worker.worker.make_compute_wait.assert_not_called()
     worker.worker.wait.assert_not_called()
 
@@ -440,7 +438,6 @@ def test_sync_load_submit_rejected_raises():
         worker.start_kv_transfers(_load_metadata(16, sync=True))
 
     assert worker.worker is not None
-    worker.worker.raise_fatal_loads.assert_not_called()
     worker.worker.make_compute_wait.assert_not_called()
     worker.worker.wait.assert_not_called()
 

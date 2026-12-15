@@ -412,18 +412,20 @@ def test_fatal_poll_error_reports_fatal_and_quarantines() -> None:
     assert len(handler._transfers) == 2
 
 
-def test_raise_fatal_loads_fails_without_a_host_wait() -> None:
-    """A load the mechanism has already given up on fails before forward,
-    and that check does not synchronize the copy."""
+def test_fatal_load_fails_in_make_compute_wait_without_a_host_wait() -> None:
+    """A load the mechanism has already given up on fails before the compute
+    stream is ordered after it, and that check does not synchronize the copy."""
     handler = _bare_handler(device_to_cpu=False)
     transfer = MagicMock()
     transfer.failed = False
     transfer.num_bytes = 8
+    transfer.job_id = 7
     handler._job_transfers = {7: transfer}
+    handler._transfers = deque([transfer])
     handler._fatal = TimeoutError("peer stalled")
 
     with pytest.raises(TimeoutError, match="peer stalled"):
-        handler.raise_fatal_loads({7})
+        handler.make_compute_wait({7})
 
     transfer.stream.synchronize.assert_not_called()
     transfer.stream.make_compute_wait.assert_not_called()
@@ -540,27 +542,30 @@ def test_fatal_store_direction_reports_its_jobs_failed() -> None:
     assert len(handler._quarantined) == 1
 
 
-def test_raise_fatal_loads_does_not_raise_a_fatal_store() -> None:
+def test_make_compute_wait_does_not_raise_a_fatal_store() -> None:
     handler = _bare_handler()
     handler._fatal = TimeoutError("peer stalled")
     transfer = MagicMock()
     transfer.failed = False
     transfer.num_bytes = 8
+    transfer.job_id = 7
     handler._job_transfers = {7: transfer}
+    handler._transfers = deque([transfer])
 
-    handler.raise_fatal_loads({7})
+    handler.make_compute_wait({7})
 
     assert transfer.failed
     assert transfer.num_bytes == 0
+    transfer.stream.make_compute_wait.assert_called_once_with()
 
 
-def test_raise_fatal_loads_ignores_another_handlers_jobs() -> None:
+def test_make_compute_wait_ignores_another_handlers_jobs() -> None:
     """The worker broadcasts the ids to every handler; only the one that
     owns a matching job may raise its fatal."""
     handler = _bare_handler()
     handler._fatal = TimeoutError("peer stalled")
 
-    handler.raise_fatal_loads({99})
+    handler.make_compute_wait({99})
 
     assert handler._job_transfers == {}
 

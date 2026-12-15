@@ -607,12 +607,18 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             self._buffer_pool.append(transfer.batch)
         return results
 
-    def raise_fatal_loads(self, job_ids: set[int]) -> None:
-        """Raise a fatal load without waiting for its copy.
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        """Make the compute stream wait for this handler's newest job.
 
-        A load the mechanism has already given up on may still write its
+        A load the mechanism has already given up on raises here, before the
+        device is ordered after its copy: that copy may still write its
         blocks. A fatal store only loses cache data, so it is marked failed
-        and left to drain.
+        and left to drain. This does not wait for the copy.
+
+        Every transfer waits for the previous one on the same stream (see
+        `transfer_async`), so the newest job in job_ids implies the end of
+        the rest. A backend that runs transfers out of submission order
+        cannot rely on this.
         """
         matched = False
         for job_id in job_ids:
@@ -625,15 +631,6 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                 transfer.num_bytes = 0
         if matched and self._fatal is not None and not self.device_to_cpu:
             raise self._fatal
-
-    def make_compute_wait(self, job_ids: set[int]) -> None:
-        """Make the compute stream wait for this handler's newest job.
-
-        Every transfer waits for the previous one on the same stream (see
-        `transfer_async`), so the newest job in job_ids implies the end of
-        the rest. A backend that runs transfers out of submission order
-        cannot rely on this.
-        """
         for transfer in reversed(self._transfers):
             if transfer.job_id in job_ids:
                 transfer.stream.make_compute_wait()
@@ -733,11 +730,6 @@ class CPUOffloadingWorker(OffloadingWorker):
             + self._load_handler.get_finished()
             + self._expedited_load_handler.get_finished()
         )
-
-    def raise_fatal_loads(self, job_ids: set[int]) -> None:
-        self._store_handler.raise_fatal_loads(job_ids)
-        self._load_handler.raise_fatal_loads(job_ids)
-        self._expedited_load_handler.raise_fatal_loads(job_ids)
 
     def make_compute_wait(self, job_ids: set[int]) -> None:
         self._store_handler.make_compute_wait(job_ids)
