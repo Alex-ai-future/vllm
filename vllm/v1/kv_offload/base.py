@@ -796,9 +796,6 @@ class OffloadingWorker(ABC):
     def get_finished(self) -> list[TransferResult]: ...
 
     @abstractmethod
-    def wait(self, job_ids: set[int]) -> None: ...
-
-    @abstractmethod
     def make_compute_wait(self, job_ids: set[int]) -> None:
         """Order the compute work submitted next after these transfers end."""
 

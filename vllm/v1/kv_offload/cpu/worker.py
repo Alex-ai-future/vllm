@@ -607,45 +607,12 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             self._buffer_pool.append(transfer.batch)
         return results
 
-    def wait(self, job_ids: set[int]):
-        for job_id in job_ids:
-            transfer = self._job_transfers.get(job_id)
-            if transfer is None:
-                continue
-            if self._fatal is not None:
-                continue
-            try:
-                transfer.stream.synchronize()
-            except RuntimeError:
-                logger.exception(
-                    "KV offload %s transfer for job %d failed while waiting "
-                    "for it to complete",
-                    self._direction_name,
-                    job_id,
-                )
-                # Recorded here: the engine need not report it again from
-                # `done`, so the next poll must not report success.
-                transfer.failed = True
-                transfer.num_bytes = 0
-            except Exception as e:
-                logger.exception(
-                    "KV offload %s direction failed while waiting for job %d; "
-                    "disabling it",
-                    self._direction_name,
-                    job_id,
-                )
-                self._mark_fatal(e)
-                transfer.failed = True
-                transfer.num_bytes = 0
-        self.raise_fatal_loads(job_ids)
-
     def raise_fatal_loads(self, job_ids: set[int]) -> None:
         """Raise a fatal load without waiting for its copy.
 
         A load the mechanism has already given up on may still write its
-        blocks. `wait` calls this after synchronizing, which can be what
-        first discovers the failure. A fatal store only loses cache data,
-        so it is marked failed and left to drain.
+        blocks. A fatal store only loses cache data, so it is marked failed
+        and left to drain.
         """
         matched = False
         for job_id in job_ids:
@@ -766,11 +733,6 @@ class CPUOffloadingWorker(OffloadingWorker):
             + self._load_handler.get_finished()
             + self._expedited_load_handler.get_finished()
         )
-
-    def wait(self, job_ids: set[int]) -> None:
-        self._store_handler.wait(job_ids)
-        self._load_handler.wait(job_ids)
-        self._expedited_load_handler.wait(job_ids)
 
     def raise_fatal_loads(self, job_ids: set[int]) -> None:
         self._store_handler.raise_fatal_loads(job_ids)

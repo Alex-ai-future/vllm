@@ -522,25 +522,6 @@ def test_fatal_sync_load_fails_before_forward_without_a_host_wait() -> None:
     assert cpu_worker._expedited_load_handler._fatal is not None
 
 
-def test_fatal_wait_error_disables_the_direction() -> None:
-    handler = _bare_handler(device_to_cpu=False)
-    transfer = MagicMock()
-    transfer.failed = False
-    transfer.num_bytes = 8
-    transfer.stream.synchronize.side_effect = TimeoutError("peer stalled")
-    handler._job_transfers = {7: transfer}
-
-    with pytest.raises(TimeoutError, match="peer stalled"):
-        handler.wait({7})
-
-    assert transfer.failed
-    assert transfer.num_bytes == 0
-    assert _submit(handler, 8) is False
-    with pytest.raises(TimeoutError, match="peer stalled"):
-        handler.shutdown()
-    assert handler._job_transfers == {7: transfer}
-
-
 def test_fatal_store_direction_reports_its_jobs_failed() -> None:
     """A store's late bytes only reach CPU memory, so its jobs can be drained."""
     handler = _bare_handler()
@@ -559,7 +540,7 @@ def test_fatal_store_direction_reports_its_jobs_failed() -> None:
     assert len(handler._quarantined) == 1
 
 
-def test_wait_does_not_raise_a_fatal_store() -> None:
+def test_raise_fatal_loads_does_not_raise_a_fatal_store() -> None:
     handler = _bare_handler()
     handler._fatal = TimeoutError("peer stalled")
     transfer = MagicMock()
@@ -567,19 +548,19 @@ def test_wait_does_not_raise_a_fatal_store() -> None:
     transfer.num_bytes = 8
     handler._job_transfers = {7: transfer}
 
-    handler.wait({7})
+    handler.raise_fatal_loads({7})
 
     assert transfer.failed
     assert transfer.num_bytes == 0
 
 
-def test_wait_ignores_a_fatal_for_other_handlers_jobs() -> None:
-    """The worker broadcasts wait() ids to every handler; only the one that
+def test_raise_fatal_loads_ignores_another_handlers_jobs() -> None:
+    """The worker broadcasts the ids to every handler; only the one that
     owns a matching job may raise its fatal."""
     handler = _bare_handler()
     handler._fatal = TimeoutError("peer stalled")
 
-    handler.wait({99})
+    handler.raise_fatal_loads({99})
 
     assert handler._job_transfers == {}
 
@@ -622,13 +603,8 @@ def test_submit_failure_is_not_reported_until_stream_drains() -> None:
     assert not stream.elapsed_called
 
 
-def test_submit_failure_still_fences_wait_and_next_submission() -> None:
-    """The faulted job keeps ordering the work that follows it.
-
-    wait() is the store-flush fence and every submission chains onto the
-    previous transfer; a faulted job that left neither would let both run
-    ahead of its in-flight copies.
-    """
+def test_submit_failure_still_orders_the_next_submission() -> None:
+    """A faulted job stays on the stream chain, so the next submit waits for it."""
 
     def fail_submit(batch, num_ops):
         raise RuntimeError("failed at index 1")
@@ -637,9 +613,6 @@ def test_submit_failure_still_fences_wait_and_next_submission() -> None:
     failed_stream = FakeCopyStream(fail_submit)
     handler._stream_pool = [failed_stream]
     _submit(handler, 7)
-
-    handler.wait({7})
-    assert failed_stream.synchronized == 1
 
     next_stream = FakeCopyStream()
     handler._stream_pool = [next_stream]
@@ -759,30 +732,6 @@ def test_submit_contains_non_runtime_errors() -> None:
     with pytest.raises(AttributeError, match="no such op"):
         handler.shutdown()
     assert handler._transfers
-
-
-def test_wait_failure_is_reported_by_the_next_poll() -> None:
-    """A transfer that fails while waited on must not poll as successful.
-
-    wait() must not raise, and the engine need not report the failure again
-    from done(), so the handler records it itself.
-    """
-    handler = _bare_handler()
-    stream = MagicMock()
-    stream.synchronize.side_effect = RuntimeError("device lost")
-    stream.done.return_value = True
-    stream.elapsed_seconds.return_value = 0.002
-    transfer = MagicMock(job_id=9, num_bytes=512, failed=False)
-    transfer.stream = stream
-    handler._job_transfers[9] = transfer
-    handler._transfers.append(transfer)
-
-    handler.wait({9})
-
-    stream.synchronize.assert_called_once_with()
-    assert transfer.failed
-    assert transfer.num_bytes == 0
-    assert [(r.job_id, r.success) for r in handler.get_finished()] == [(9, False)]
 
 
 @pytest.mark.parametrize("device_sync_fails", [False, True])
