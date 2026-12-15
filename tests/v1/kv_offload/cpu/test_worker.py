@@ -341,6 +341,8 @@ def _bare_handler(device_to_cpu: bool = True):
     handler._engine = FakeCopyEngine()
     handler._fatal = None
     handler._quarantined = []
+    handler._copy_abandoned = False
+    handler._copy_wait_timeout_s = 30.0
     return handler
 
 
@@ -495,9 +497,10 @@ def _sync_load_metadata(job_id: int):
     )
 
 
-def test_sync_load_orders_compute_without_a_host_wait() -> None:
-    """A sync load orders the compute stream and returns before the copy ends."""
+def test_sync_load_orders_compute_once_the_copy_is_done() -> None:
+    """The host polls the copy, then orders compute, without synchronizing."""
     cpu_worker, stream = _cpu_worker_for_sync_load()
+    stream.ready = True
     connector = _connector_for_sync_load(cpu_worker)
 
     connector.start_kv_transfers(_sync_load_metadata(7))
@@ -505,6 +508,43 @@ def test_sync_load_orders_compute_without_a_host_wait() -> None:
     assert stream.compute_waited == 1
     assert stream.synchronized == 0
     assert stream.waited_compute == 1
+
+
+def test_sync_load_timeout_does_not_order_compute() -> None:
+    """A copy that misses the deadline is abandoned before compute waits."""
+    cpu_worker, stream = _cpu_worker_for_sync_load()
+    cpu_worker._expedited_load_handler._copy_wait_timeout_s = 0
+    connector = _connector_for_sync_load(cpu_worker)
+
+    with pytest.raises(TimeoutError, match="timed out"):
+        connector.start_kv_transfers(_sync_load_metadata(7))
+
+    handler = cpu_worker._expedited_load_handler
+    assert stream.compute_waited == 0
+    assert stream.synchronized == 0
+    assert handler._copy_abandoned
+    assert len(handler._quarantined) == 1
+
+
+def test_shutdown_skips_device_sync_after_an_abandoned_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cpu_worker, _stream = _cpu_worker_for_sync_load()
+    cpu_worker._expedited_load_handler._copy_wait_timeout_s = 0
+    connector = _connector_for_sync_load(cpu_worker)
+    with pytest.raises(TimeoutError):
+        connector.start_kv_transfers(_sync_load_metadata(7))
+
+    endpoint = MagicMock()
+    cpu_worker._endpoint = endpoint
+    synchronize = MagicMock()
+    monkeypatch.setattr(torch.accelerator, "synchronize", synchronize)
+
+    with pytest.raises(TimeoutError, match="timed out"):
+        cpu_worker.shutdown()
+
+    synchronize.assert_not_called()
+    endpoint.cleanup.assert_not_called()
 
 
 def test_fatal_sync_load_fails_before_forward_without_a_host_wait() -> None:

@@ -323,8 +323,8 @@ class OffloadingConnectorWorker:
             self._failed_recving.add(entry.req_id)
             self._rejected_loads.add(entry.req_id)
         if sync_job_ids:
-            # Raises a load the mechanism has already given up on, then orders
-            # the compute stream after the copy. The host does not wait here.
+            # Polls the copy, then orders the compute stream after it. A copy
+            # that misses the deadline fails the step and is not waited on.
             self.worker.make_compute_wait(sync_job_ids)
 
     def prepare_store_kv(self, metadata: OffloadingConnectorMetadata):

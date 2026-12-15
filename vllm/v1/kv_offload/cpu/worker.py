@@ -4,10 +4,12 @@
 
 Copy planning and transfer queues live here. The rows a transfer addresses and
 the copy mechanisms come from a `CPUEndpoint`; device selection stays behind
-the endpoint's runtime, the endpoint owns pinned host allocation, and
-`shutdown()` synchronizes the device once before releasing the endpoint.
+the endpoint's runtime, and the endpoint owns pinned host allocation.
+`shutdown()` synchronizes the device once before releasing it, unless a copy
+was abandoned.
 """
 
+import time
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -34,6 +36,12 @@ if TYPE_CHECKING:
     from vllm.v1.kv_offload.cpu.endpoints.base import CPUEndpoint
 
 logger = init_logger(__name__)
+
+# Host deadline for a copy the compute stream is about to wait on.
+# Past this, the copy may still be writing, so the compute stream must not
+# wait on it and shutdown must not synchronize the device.
+_COPY_WAIT_TIMEOUT_S = 30.0
+_COPY_WAIT_POLL_S = 0.001
 
 
 def compute_sub_block_ptrs(
@@ -458,6 +466,10 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         # Transfers whose memory is quarantined after a fatal error. Their
         # streams and batches must stay alive until the process exits.
         self._quarantined: list[Transfer] = []
+        # A timed-out copy may still be running. Device-wide sync would wait
+        # for that stream.
+        self._copy_abandoned = False
+        self._copy_wait_timeout_s = _COPY_WAIT_TIMEOUT_S
 
     @property
     def _direction_name(self) -> str:
@@ -607,13 +619,70 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             self._buffer_pool.append(transfer.batch)
         return results
 
+    def _newest_transfer(self, job_ids: set[int]) -> Transfer | None:
+        for transfer in reversed(self._transfers):
+            if transfer.job_id in job_ids:
+                return transfer
+        return None
+
+    def _abandon_copy(self, transfer: Transfer, error: Exception) -> None:
+        """Keep a copy that may still be writing, and do not wait for it."""
+        self._mark_fatal(error)
+        transfer.failed = True
+        transfer.num_bytes = 0
+        self._copy_abandoned = True
+        if transfer not in self._quarantined:
+            self._quarantined.append(transfer)
+
+    def _await_copy(self, transfer: Transfer) -> None:
+        """Poll until the copy is done. A deadline abandons it."""
+        deadline = time.monotonic() + self._copy_wait_timeout_s
+        while True:
+            try:
+                if transfer.stream.done():
+                    return
+            except RuntimeError:
+                logger.exception(
+                    "KV offload %s transfer failed for job %d while waiting "
+                    "for it to complete",
+                    self._direction_name,
+                    transfer.job_id,
+                )
+                transfer.failed = True
+                transfer.num_bytes = 0
+                return
+            except Exception as e:
+                logger.exception(
+                    "KV offload %s direction failed while waiting for job %d; "
+                    "disabling it",
+                    self._direction_name,
+                    transfer.job_id,
+                )
+                self._abandon_copy(transfer, e)
+                raise
+            if time.monotonic() >= deadline:
+                logger.error(
+                    "KV offload %s job %d timed out after %.3fs",
+                    self._direction_name,
+                    transfer.job_id,
+                    self._copy_wait_timeout_s,
+                )
+                timed_out = TimeoutError(
+                    f"KV offload {self._direction_name} job "
+                    f"{transfer.job_id} timed out after "
+                    f"{self._copy_wait_timeout_s:g}s"
+                )
+                self._abandon_copy(transfer, timed_out)
+                raise timed_out
+            time.sleep(_COPY_WAIT_POLL_S)
+
     def make_compute_wait(self, job_ids: set[int]) -> None:
         """Make the compute stream wait for this handler's newest job.
 
-        A load the mechanism has already given up on raises here, before the
-        device is ordered after its copy: that copy may still write its
-        blocks. A fatal store only loses cache data, so it is marked failed
-        and left to drain. This does not wait for the copy.
+        The host polls that copy first. On deadline the direction is fatal
+        and the compute stream is not ordered after it. A load the mechanism
+        has already given up on raises before that ordering. A fatal store
+        only loses cache data, so it is marked failed and left to drain.
 
         Every transfer waits for the previous one on the same stream (see
         `transfer_async`), so the newest job in job_ids implies the end of
@@ -631,10 +700,11 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                 transfer.num_bytes = 0
         if matched and self._fatal is not None and not self.device_to_cpu:
             raise self._fatal
-        for transfer in reversed(self._transfers):
-            if transfer.job_id in job_ids:
-                transfer.stream.make_compute_wait()
-                return
+        transfer = self._newest_transfer(job_ids)
+        if transfer is not None and not transfer.failed:
+            self._await_copy(transfer)
+        if transfer is not None:
+            transfer.stream.make_compute_wait()
 
     def shutdown(self) -> None:
         """Drain this direction and release its transfer-side resources."""
@@ -758,7 +828,17 @@ class CPUOffloadingWorker(OffloadingWorker):
                 if not isinstance(e, RuntimeError):
                     fatal = fatal or e
 
-        if handler_failed:
+        abandoned = any(
+            handler._copy_abandoned is True
+            for handler in (
+                self._store_handler,
+                self._load_handler,
+                self._expedited_load_handler,
+            )
+        )
+        if handler_failed and abandoned:
+            logger.warning("Skipping device sync after an abandoned CPU offload copy")
+        elif handler_failed:
             try:
                 torch.accelerator.synchronize()
             except Exception:
