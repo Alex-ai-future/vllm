@@ -44,6 +44,57 @@ def _set_spawn_method(monkeypatch):
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 
 
+def _page_residency(mmap_obj: mmap.mmap, length: int) -> list[bool]:
+    """Return Linux page-residency bits for a writable mmap."""
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        mincore = libc.mincore
+    except AttributeError:
+        pytest.skip("mincore is unavailable")
+
+    page_count = (length + PAGE_SIZE - 1) // PAGE_SIZE
+    mincore.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_ubyte),
+    ]
+    mincore.restype = ctypes.c_int
+    vector = (ctypes.c_ubyte * page_count)()
+    address = ctypes.addressof(ctypes.c_ubyte.from_buffer(mmap_obj))
+    result = mincore(ctypes.c_void_p(address), length, vector)
+    if result != 0:
+        raise OSError(ctypes.get_errno())
+    return [bool(value & 1) for value in vector]
+
+
+@contextlib.contextmanager
+def _multi_region(
+    engine_id: str,
+    num_workers: int,
+    num_chunks: int = 4,
+    cpu_page_size: int = PAGE_SIZE,
+):
+    """Context manager: create one SharedOffloadRegion per rank, clean up on exit."""
+    regions = [
+        SharedOffloadRegion(
+            engine_id=engine_id,
+            num_chunks=num_chunks,
+            rank=rank,
+            kv_bytes_per_chunk=num_workers * cpu_page_size,
+            cpu_page_size=cpu_page_size,
+            # These workers intentionally construct without a barrier.  The
+            # owner must therefore be assigned by the last opener, not rank 0.
+            unlink_owner=rank == num_workers - 1,
+        )
+        for rank in range(num_workers)
+    ]
+    try:
+        yield regions
+    finally:
+        for r in regions:
+            r.cleanup()
+
+
 def _make_region(
     engine_id: str,
     num_chunks: int = 4,
@@ -81,29 +132,6 @@ def _cleanup_file(path: str) -> None:
         os.unlink(path)
 
 
-def _page_residency(mmap_obj: mmap.mmap, length: int) -> list[bool]:
-    """Return Linux page-residency bits for a writable mmap."""
-    try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        mincore = libc.mincore
-    except AttributeError:
-        pytest.skip("mincore is unavailable")
-
-    page_count = (length + PAGE_SIZE - 1) // PAGE_SIZE
-    mincore.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_size_t,
-        ctypes.POINTER(ctypes.c_ubyte),
-    ]
-    mincore.restype = ctypes.c_int
-    vector = (ctypes.c_ubyte * page_count)()
-    address = ctypes.addressof(ctypes.c_ubyte.from_buffer(mmap_obj))
-    result = mincore(ctypes.c_void_p(address), length, vector)
-    if result != 0:
-        raise OSError(ctypes.get_errno())
-    return [bool(value & 1) for value in vector]
-
-
 @contextlib.contextmanager
 def _region(engine_id: str, **kwargs):
     """Context manager: create one region, clean up on exit."""
@@ -115,34 +143,6 @@ def _region(engine_id: str, **kwargs):
             r._unlink()
         r.cleanup()
         _cleanup_file(r.mmap_path)
-
-
-@contextlib.contextmanager
-def _multi_region(
-    engine_id: str,
-    num_workers: int,
-    num_chunks: int = 4,
-    cpu_page_size: int = PAGE_SIZE,
-):
-    """Context manager: create one SharedOffloadRegion per rank, clean up on exit."""
-    regions = [
-        SharedOffloadRegion(
-            engine_id=engine_id,
-            num_chunks=num_chunks,
-            rank=rank,
-            kv_bytes_per_chunk=num_workers * cpu_page_size,
-            cpu_page_size=cpu_page_size,
-            # These workers intentionally construct without a barrier.  The
-            # owner must therefore be assigned by the last opener, not rank 0.
-            unlink_owner=rank == num_workers - 1,
-        )
-        for rank in range(num_workers)
-    ]
-    try:
-        yield regions
-    finally:
-        for r in regions:
-            r.cleanup()
 
 
 def _race_construct(
@@ -1185,6 +1185,125 @@ def test_cleanup_unregisters_every_pinned_chunk(iid):
     ]
 
 
+def test_host_registration_reuses_cudart(monkeypatch):
+    """Registering and releasing multiple slots constructs one runtime wrapper."""
+    cudart = MagicMock()
+    cudart.cudaHostRegister.return_value = 0
+    cudart.cudaHostUnregister.return_value = 0
+    constructor = MagicMock(return_value=cudart)
+    monkeypatch.setattr(cuda_module, "CudaRTLibrary", constructor)
+    cuda_module._get_cudart.cache_clear()
+    try:
+        runtime = cuda_module.CudaRuntime()
+        for ptr in (0x100000, 0x200000):
+            assert runtime.register_host(ptr, PAGE_SIZE)
+            runtime.unregister_host(ptr)
+        constructor.assert_called_once_with()
+        assert cudart.cudaHostRegister.call_count == 2
+        assert cudart.cudaHostUnregister.call_count == 2
+    finally:
+        cuda_module._get_cudart.cache_clear()
+
+
+@pytest.mark.parametrize("fail_at", [0, 1, 2])
+def test_pin_mmap_region_failure_leaves_region_pageable(iid, host_register, fail_at):
+    """A failed chunk unregisters the chunks before it on the same range, so
+    the region is pinned whole or not at all."""
+    register, unregister = host_register
+    register.side_effect = [True] * fail_at + [False]
+    with _region(iid, num_chunks=5, cpu_page_size=3 * PAGE_SIZE) as region:
+        worker_module.pin_mmap_region(region)
+        base = region._base.data_ptr()
+        assert not region.is_pinned
+        assert region.pinned_addresses == []
+
+    registered = [base + i * 6 * PAGE_SIZE for i in range(fail_at)]
+    failed_size = min(6, 15 - 6 * fail_at) * PAGE_SIZE
+    assert register.call_args_list == [
+        *(call(address, 6 * PAGE_SIZE) for address in registered),
+        call(base + fail_at * 6 * PAGE_SIZE, failed_size),
+    ]
+    assert unregister.call_args_list == [
+        call(address) for address in reversed(registered)
+    ]
+
+
+def test_pin_mmap_region_stop_leaves_region_pageable(iid, host_register):
+    register, unregister = host_register
+    with _region(iid, num_chunks=5, cpu_page_size=3 * PAGE_SIZE) as region:
+        worker_module.pin_mmap_region(
+            region, should_stop=lambda: register.call_count == 2
+        )
+        base = region._base.data_ptr()
+        assert not region.is_pinned
+    assert register.call_count == 2
+    assert unregister.call_args_list == [call(base + 6 * PAGE_SIZE), call(base)]
+
+
+@pytest.mark.parametrize("case", ["ready", "pin_fails", "stopped"])
+def test_deferred_host_setup(iid, host_register, monkeypatch, case):
+    """The worker turns ready only after its region is pre-faulted and pinned."""
+    register, _ = host_register
+    register.return_value = case != "pin_fails"
+    monkeypatch.setattr(torch.accelerator, "set_device_index", lambda _: None)
+    with _region(iid, num_chunks=3, num_workers=2, rank=1, populate=False) as region:
+        # Pinning goes through the region's registrar; the worker runtime only
+        # provides the capture-relaxation hook here.
+        worker_runtime = MagicMock(spec=DeviceRuntime)
+        worker = worker_module.CPUOffloadingWorker.__new__(
+            worker_module.CPUOffloadingWorker
+        )
+        worker._runtime = worker_runtime
+        worker._mmap_region = region
+        worker._defer_host_setup = True
+        worker._device = 0
+        worker._prefault_shard = None
+        worker._pin_memory = True
+        worker._worker_slot_only = True
+        worker._pin_pace = 0.0
+        worker._setup_stop = threading.Event()
+        worker._ready = threading.Event()
+        if case == "stopped":
+            worker._setup_stop.set()
+
+        worker.start_deferred_setup()
+        assert worker._setup_thread is not None
+        worker._setup_thread.join()
+
+        assert worker.is_ready() == region.is_pinned == (case == "ready")
+        assert register.called == (case != "stopped")
+
+
+def test_pin_mmap_region_when_host_register_unsupported_stays_pageable(
+    iid, host_register
+):
+    """A platform without host registration support (register_host()
+    returning False) leaves the region pageable instead of failing worker
+    startup."""
+    register, _ = host_register
+    register.return_value = False
+    with _region(iid) as region:
+        worker_module.pin_mmap_region(region)
+        assert not region.is_pinned
+        assert region.pinned_addresses == []
+
+
+def test_cleanup_after_create_next_worker_view_releases_mmap(iid):
+    """cleanup() must close the mmap even after create_next_worker_view was called.
+    create_next_worker_view returns a view that shares storage with _base; both must be
+    released before mmap.close() can succeed."""
+    r = _make_region(iid)
+    mmap_obj = r.mmap_obj  # captured before cleanup() clears it
+    assert mmap_obj is not None
+
+    t = r.create_next_worker_view(PAGE_SIZE)
+    del t
+
+    r.cleanup()
+
+    assert mmap_obj.closed, "mmap should be closed after releasing the tensor"
+
+
 @pytest.fixture
 def host_register(monkeypatch):
     """Mock the platform runtime's host registration with registrations capped
@@ -1316,125 +1435,6 @@ def test_pin_mmap_region_selects_by_savings_not_row_count(
         if own_slots
         else [(0x100000, region.total_size_bytes)]
     )
-
-
-def test_host_registration_reuses_cudart(monkeypatch):
-    """Registering and releasing multiple slots constructs one runtime wrapper."""
-    cudart = MagicMock()
-    cudart.cudaHostRegister.return_value = 0
-    cudart.cudaHostUnregister.return_value = 0
-    constructor = MagicMock(return_value=cudart)
-    monkeypatch.setattr(cuda_module, "CudaRTLibrary", constructor)
-    cuda_module._get_cudart.cache_clear()
-    try:
-        runtime = cuda_module.CudaRuntime()
-        for ptr in (0x100000, 0x200000):
-            assert runtime.register_host(ptr, PAGE_SIZE)
-            runtime.unregister_host(ptr)
-        constructor.assert_called_once_with()
-        assert cudart.cudaHostRegister.call_count == 2
-        assert cudart.cudaHostUnregister.call_count == 2
-    finally:
-        cuda_module._get_cudart.cache_clear()
-
-
-@pytest.mark.parametrize("fail_at", [0, 1, 2])
-def test_pin_mmap_region_failure_leaves_region_pageable(iid, host_register, fail_at):
-    """A failed chunk unregisters the chunks before it on the same range, so
-    the region is pinned whole or not at all."""
-    register, unregister = host_register
-    register.side_effect = [True] * fail_at + [False]
-    with _region(iid, num_chunks=5, cpu_page_size=3 * PAGE_SIZE) as region:
-        worker_module.pin_mmap_region(region)
-        base = region._base.data_ptr()
-        assert not region.is_pinned
-        assert region.pinned_addresses == []
-
-    registered = [base + i * 6 * PAGE_SIZE for i in range(fail_at)]
-    failed_size = min(6, 15 - 6 * fail_at) * PAGE_SIZE
-    assert register.call_args_list == [
-        *(call(address, 6 * PAGE_SIZE) for address in registered),
-        call(base + fail_at * 6 * PAGE_SIZE, failed_size),
-    ]
-    assert unregister.call_args_list == [
-        call(address) for address in reversed(registered)
-    ]
-
-
-def test_pin_mmap_region_stop_leaves_region_pageable(iid, host_register):
-    register, unregister = host_register
-    with _region(iid, num_chunks=5, cpu_page_size=3 * PAGE_SIZE) as region:
-        worker_module.pin_mmap_region(
-            region, should_stop=lambda: register.call_count == 2
-        )
-        base = region._base.data_ptr()
-        assert not region.is_pinned
-    assert register.call_count == 2
-    assert unregister.call_args_list == [call(base + 6 * PAGE_SIZE), call(base)]
-
-
-@pytest.mark.parametrize("case", ["ready", "pin_fails", "stopped"])
-def test_deferred_host_setup(iid, host_register, monkeypatch, case):
-    """The worker turns ready only after its region is pre-faulted and pinned."""
-    register, _ = host_register
-    register.return_value = case != "pin_fails"
-    monkeypatch.setattr(torch.accelerator, "set_device_index", lambda _: None)
-    with _region(iid, num_chunks=3, num_workers=2, rank=1, populate=False) as region:
-        # Pinning goes through the region's registrar; the worker runtime only
-        # provides the capture-relaxation hook here.
-        worker_runtime = MagicMock(spec=DeviceRuntime)
-        worker = worker_module.CPUOffloadingWorker.__new__(
-            worker_module.CPUOffloadingWorker
-        )
-        worker._runtime = worker_runtime
-        worker._mmap_region = region
-        worker._defer_host_setup = True
-        worker._device = 0
-        worker._prefault_shard = None
-        worker._pin_memory = True
-        worker._worker_slot_only = True
-        worker._pin_pace = 0.0
-        worker._setup_stop = threading.Event()
-        worker._ready = threading.Event()
-        if case == "stopped":
-            worker._setup_stop.set()
-
-        worker.start_deferred_setup()
-        assert worker._setup_thread is not None
-        worker._setup_thread.join()
-
-        assert worker.is_ready() == region.is_pinned == (case == "ready")
-        assert register.called == (case != "stopped")
-
-
-def test_pin_mmap_region_when_host_register_unsupported_stays_pageable(
-    iid, host_register
-):
-    """A platform without host registration support (register_host()
-    returning False) leaves the region pageable instead of failing worker
-    startup."""
-    register, _ = host_register
-    register.return_value = False
-    with _region(iid) as region:
-        worker_module.pin_mmap_region(region)
-        assert not region.is_pinned
-        assert region.pinned_addresses == []
-
-
-def test_cleanup_after_create_next_worker_view_releases_mmap(iid):
-    """cleanup() must close the mmap even after create_next_worker_view was called.
-    create_next_worker_view returns a view that shares storage with _base; both must be
-    released before mmap.close() can succeed."""
-    r = _make_region(iid)
-    mmap_obj = r.mmap_obj  # captured before cleanup() clears it
-    assert mmap_obj is not None
-
-    t = r.create_next_worker_view(PAGE_SIZE)
-    del t
-
-    r.cleanup()
-
-    assert mmap_obj.closed, "mmap should be closed after releasing the tensor"
 
 
 # ---------------------------------------------------------------------------
