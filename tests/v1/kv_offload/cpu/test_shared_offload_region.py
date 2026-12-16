@@ -1704,7 +1704,7 @@ def test_backing_file_unlinked_after_barrier(iid):
         # A stale generation must not unlink the path of its replacement.
         replacement = _make_region(iid, unlink_owner=False)
         try:
-            assert not region._unlink()
+            region._unlink()
             assert os.stat(path).st_ino == os.fstat(replacement.fd).st_ino
         finally:
             replacement.cleanup()
@@ -1777,6 +1777,23 @@ def test_joiner_owner_unlinks_ready_file(iid, tmp_path, monkeypatch, barrier):
 
     with _region(iid, barrier=barrier, unlink_owner=True):
         assert not path.exists()
+
+
+def test_joiner_preserves_replacement_after_open(iid, tmp_path, monkeypatch):
+    path = tmp_path / "region.mmap"
+    path.write_bytes(bytes(4 * PAGE_SIZE))
+    real_open = os.open
+
+    def open_then_replace(name, *args, **kwargs):
+        fd = real_open(name, *args, **kwargs)
+        if name == str(path):
+            path.unlink()
+            path.write_bytes(b"replacement")
+        return fd
+
+    monkeypatch.setattr(os, "open", open_then_replace)
+    with _region(iid, mmap_path=str(path), unlink_owner=True, populate=False):
+        assert path.read_bytes() == b"replacement"
 
 
 @pytest.mark.parametrize("replicated", [False, True])

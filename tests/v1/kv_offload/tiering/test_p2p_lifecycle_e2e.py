@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
+from glob import glob
 
 import pytest
 
@@ -167,6 +168,7 @@ def test_tier_construction_error_fails_startup(
         ),
     ):
         pass
+    assert not glob(f"/dev/shm/vllm_offload_{config.engine_id}.mmap*")
 
 
 @pytest.fixture
