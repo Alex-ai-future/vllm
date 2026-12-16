@@ -16,7 +16,7 @@ import threading
 import time
 import uuid
 from collections.abc import Generator, Iterable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from typing import cast
 from unittest.mock import MagicMock, patch
 
@@ -3589,7 +3589,7 @@ def test_spec_rejects_invalid_access_mode():
     "secondary_tiers", [[], [{"type": "example"}]], ids=["primary", "secondary"]
 )
 def test_tiering_spec_segments_region_and_skips_scheduler_prefault(
-    monkeypatch, request, secondary_tiers
+    monkeypatch, secondary_tiers
 ):
     """A secondary tier can still read the worker's bytes after unlink."""
     monkeypatch.setattr(TieringOffloadingSpec, "_shared_region_barrier", MagicMock())
@@ -3615,24 +3615,25 @@ def test_tiering_spec_segments_region_and_skips_scheduler_prefault(
         region_module.SharedOffloadRegion,
         TieringOffloadingSpec(config).create_worker(MagicMock()),
     )
-    request.addfinalizer(worker.abort_startup_cleanup)
-    paths = [path for path, _, _ in worker._segments]
-    assert len(paths) > 1
-    assert all(os.path.exists(path) == bool(secondary_tiers) for path in paths)
-    worker.base_tensor[-1] = 37
-    worker_populated = len(populated)
-
-    manager = TieringOffloadingSpec(config).get_manager()
-    request.addfinalizer(manager.shutdown)
-    assert isinstance(manager, TieringOffloadingManager)
-    assert worker_populated > 0 and len(populated) == worker_populated
-    assert not any(os.path.exists(path) for path in paths)
-    scheduler = manager.primary_tier._mmap_region
-    if secondary_tiers:
-        assert scheduler is not None and not scheduler.is_pinned
-        assert scheduler.base_tensor[-1].item() == 37
-    else:
-        assert scheduler is None
+    with ExitStack() as cleanup:
+        cleanup.callback(worker.abort_startup_cleanup)
+        paths = [path for path, _, _ in worker._segments]
+        assert len(paths) > 1
+        assert all(os.path.exists(path) == bool(secondary_tiers) for path in paths)
+        worker.base_tensor[-1] = 37
+        spec = TieringOffloadingSpec(config)
+        worker_populated = len(populated)
+        manager = spec.get_manager()
+        scheduler = spec._scheduler_mmap
+        cleanup.callback(manager.shutdown)
+        assert isinstance(manager, TieringOffloadingManager)
+        assert worker_populated > 0 and len(populated) == worker_populated
+        assert not any(os.path.exists(path) for path in paths)
+        if secondary_tiers:
+            assert scheduler is not None and not scheduler.is_pinned
+            assert scheduler.base_tensor[-1].item() == 37
+        else:
+            assert scheduler is None
 
 
 def test_cascade_store_feeds_backpressure_only_written_bytes(

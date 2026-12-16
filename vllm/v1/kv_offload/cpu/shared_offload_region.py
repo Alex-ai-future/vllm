@@ -252,8 +252,8 @@ class SharedOffloadRegion:
                 self.fd = os.open(self.mmap_path, os.O_RDWR)
                 _wait_for_file_size(self.fd, self._segments[0][2])
                 if not mmap_path or unlink_owner:
-                    for path, _, _ in self._segments:
-                        stat = os.stat(path)
+                    for path, offset, _ in self._segments:
+                        stat = os.fstat(self.fd) if offset == 0 else os.stat(path)
                         self._mmap_identities[path] = (stat.st_dev, stat.st_ino)
                 logger.info("Opened existing mmap file %s", self.mmap_path)
             else:
@@ -418,9 +418,8 @@ class SharedOffloadRegion:
                 if fd != self.fd:
                     os.close(fd)
 
-    def _unlink(self) -> bool:
+    def _unlink(self) -> None:
         """Unlink only segment paths that still name this generation."""
-        unlinked = False
         for path, _, _ in self._segments:
             identity = self._mmap_identities.get(path)
             if identity is None:
@@ -430,12 +429,10 @@ class SharedOffloadRegion:
                 if (stat.st_dev, stat.st_ino) == identity:
                     os.unlink(path)
                     logger.info("Unlinked mmap file %s", path)
-                    unlinked = True
                 else:
                     logger.warning(
                         "Kept mmap file %s: it no longer names our region", path
                     )
-        return unlinked
 
     def prefault_ranges(
         self, shard: tuple[int, int] | None = None

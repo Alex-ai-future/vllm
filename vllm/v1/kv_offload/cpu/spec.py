@@ -58,9 +58,9 @@ def _all_workers_barrier() -> None:
 
 
 class CPUOffloadingSpec(OffloadingSpec):
+    _shared_region_barrier = staticmethod(_all_workers_barrier)
     BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     SHARED_REGION_PER_RANK = True
-    _shared_region_barrier = staticmethod(_all_workers_barrier)
 
     @classmethod
     def build_metric_definitions(
@@ -385,7 +385,7 @@ class CPUOffloadingSpec(OffloadingSpec):
             )
         except Exception:
             if mmap_region is not None:
-                mmap_region.abort_startup_cleanup()
+                mmap_region.cleanup()
             raise
 
     @override

@@ -494,6 +494,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     secondary_tiers=secondary_tiers,
                     tier_poll_interval_s=self.tier_poll_interval_s,
                 )
+                self._scheduler_mmap = scheduler_mmap
                 self._manager = tiering_manager
             except Exception:
                 for tier in reversed(secondary_tiers):
@@ -641,7 +642,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 runtime=runtime,
             )
         except Exception:
-            worker_mmap.abort_startup_cleanup()
+            worker_mmap.cleanup()
             raise
 
     @property
