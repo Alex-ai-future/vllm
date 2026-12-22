@@ -28,6 +28,9 @@ from vllm.v1.core.kv_cache_utils import (
     init_none_hash,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+from vllm.v1.outputs import KVLoadGroupTransfer
 from vllm.v1.request import Request, RequestStatus
 
 from .utils import (
@@ -38,6 +41,7 @@ from .utils import (
     create_scheduler,
     create_vllm_config,
     make_kv_cache_config,
+    make_kv_cache_group,
 )
 
 
@@ -1063,3 +1067,158 @@ def test_recompute_after_failed_sync_load_matches_cold_run(
 
         assert (tmp_path / "load_failed").exists(), "no load was attempted"
         assert recovered[0].outputs[0].token_ids == computed[0].outputs[0].token_ids
+
+
+def _group_load_result(
+    block_ids: list[int], failed_ids: set[int]
+) -> KVLoadGroupTransfer:
+    attempted = tuple(block_id for block_id in block_ids if block_id != 0)
+    succeeded = tuple(block_id for block_id in attempted if block_id not in failed_ids)
+    return KVLoadGroupTransfer(attempted, succeeded)
+
+
+def _schedule_async_load(scheduler: Scheduler, request: Request, matched_tokens: int):
+    scheduler.add_request(request)
+    scheduler.connector = create_mock_connector()
+    scheduler.connector.get_loaded_kv_cache_group_ids.return_value = tuple(
+        range(len(scheduler.kv_cache_config.kv_cache_groups))
+    )
+    scheduler.connector.get_num_new_matched_tokens.return_value = (
+        matched_tokens,
+        True,
+    )
+    scheduler.connector.take_events.return_value = ()
+    output = scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    return output
+
+
+def test_dense_prefix_load_result_rewinds_to_failed_block():
+    """A dense full-attention group keeps the prefix before the first failed
+    attempted block."""
+    scheduler = create_scheduler(create_vllm_config(kv_load_failure_policy="recompute"))
+    request = create_request(num_tokens=8 * scheduler.block_size)
+    matched_tokens = 6 * scheduler.block_size
+    scheduler_output = _schedule_async_load(scheduler, request, matched_tokens)
+    (block_ids,) = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+    failed_block = block_ids[2]
+    scheduler.update_from_output(
+        scheduler_output,
+        create_model_runner_output(
+            [],
+            finished_recving={request.request_id},
+            kv_load_results={
+                request.request_id: (_group_load_result(block_ids, {failed_block}),)
+            },
+        ),
+    )
+    assert request.num_computed_tokens == 2 * scheduler.block_size
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert scheduler.failed_recving_kv_req_ids == {request.request_id}
+
+
+def test_null_prefix_load_result_recomputes_from_zero():
+    """A sliding-window table with leading nulls cannot resume from a later
+    failed window block, so the request recomputes from token 0."""
+    vllm_config = create_vllm_config(
+        kv_load_failure_policy="recompute",
+        max_num_batched_tokens=256,
+        max_model_len=512,
+    )
+    scheduler = create_scheduler(
+        vllm_config,
+        kv_cache_config=KVCacheConfig(
+            num_blocks=1000,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                make_kv_cache_group(
+                    ["layer"],
+                    AttentionSpec(
+                        block_size=16,
+                        num_kv_heads=4,
+                        head_size=16,
+                        dtype=torch.float16,
+                    ),
+                    SlidingWindowManager,
+                    SlidingWindowManager.config(sliding_window=32),
+                )
+            ],
+        ),
+    )
+    request = create_request(num_tokens=128)
+    scheduler_output = _schedule_async_load(scheduler, request, 96)
+    (block_ids,) = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+    assert block_ids[0] == 0
+    failed_block = next(block_id for block_id in block_ids if block_id != 0)
+    scheduler.update_from_output(
+        scheduler_output,
+        create_model_runner_output(
+            [],
+            finished_recving={request.request_id},
+            kv_load_results={
+                request.request_id: (_group_load_result(block_ids, {failed_block}),)
+            },
+        ),
+    )
+    assert request.num_computed_tokens == 0
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert scheduler.failed_recving_kv_req_ids == {request.request_id}
+
+
+def test_mixed_group_load_result_uses_the_most_conservative_recovery():
+    """Full attention can rewind, but a sliding-window failure forces the
+    request to the more conservative recovery point."""
+    vllm_config = create_vllm_config(
+        kv_load_failure_policy="recompute",
+        max_num_batched_tokens=256,
+        max_model_len=512,
+    )
+    scheduler = create_scheduler(
+        vllm_config,
+        kv_cache_config=make_kv_cache_config(
+            block_size=16, swa_enabled=True, sw_size=32, num_blocks=1000
+        ),
+    )
+    request = create_request(num_tokens=128)
+    scheduler_output = _schedule_async_load(scheduler, request, 96)
+    full_ids, swa_ids = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+    assert swa_ids[0] == 0
+    scheduler.update_from_output(
+        scheduler_output,
+        create_model_runner_output(
+            [],
+            finished_recving={request.request_id},
+            kv_load_results={
+                request.request_id: (
+                    _group_load_result(full_ids, {full_ids[2]}),
+                    _group_load_result(swa_ids, set()),
+                )
+            },
+        ),
+    )
+    assert request.num_computed_tokens == 2 * scheduler.block_size
+
+    scheduler = create_scheduler(
+        vllm_config,
+        kv_cache_config=make_kv_cache_config(
+            block_size=16, swa_enabled=True, sw_size=32, num_blocks=1000
+        ),
+    )
+    request2 = create_request(num_tokens=128)
+    scheduler_output = _schedule_async_load(scheduler, request2, 96)
+    full_ids, swa_ids = scheduler.kv_cache_manager.get_block_ids(request2.request_id)
+    failed_swa = next(block_id for block_id in swa_ids if block_id != 0)
+    scheduler.update_from_output(
+        scheduler_output,
+        create_model_runner_output(
+            [],
+            finished_recving={request2.request_id},
+            kv_load_results={
+                request2.request_id: (
+                    _group_load_result(full_ids, set()),
+                    _group_load_result(swa_ids, {failed_swa}),
+                )
+            },
+        ),
+    )
+    assert request2.num_computed_tokens == 0

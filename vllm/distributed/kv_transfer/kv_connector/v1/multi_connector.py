@@ -39,7 +39,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SlidingWindowManager,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
-from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.outputs import KVConnectorOutput, merge_kv_load_results
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVCacheEvent
@@ -534,6 +534,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             child_results = c.get_transfer_results(finished_req_ids)
             results.kv_checksums.update(child_results.kv_checksums)
             results.failed_sync_recving.update(child_results.failed_sync_recving)
+            merge_kv_load_results(
+                results.kv_load_results, child_results.kv_load_results
+            )
             if not self._range_load:
                 results.finished_recving.update(child_results.finished_recving)
                 results.failed_recving.update(child_results.failed_recving)

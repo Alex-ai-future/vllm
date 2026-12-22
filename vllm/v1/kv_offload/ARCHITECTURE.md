@@ -84,6 +84,9 @@ Native offload core
 5. **Failure.** A tier that is not ready returns MISS or skips the store.
    Expected tier and I/O failures become events at the connector; invariant
    violations still assert. See CODE_PRINCIPLES **Failure** for the boundary.
+   An async load failure is reported per request and KV cache group as the
+   blocks that load attempted and which of them succeeded. Core chooses
+   rewind or recompute from each group's block table.
 6. **Group semantics.** Consume the normalized `OffloadingGroupConfig` fields
    (for example `sliding_window_size_in_chunks`); never import or branch on
    vLLM KV-cache spec classes. Group layout and sharding stay in the adapter.

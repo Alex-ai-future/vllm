@@ -53,7 +53,7 @@ from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
-from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.outputs import KVConnectorOutput, KVLoadGroupTransfer
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -128,6 +128,13 @@ class KVConnectorTransferResults:
     # request from scratch, without loading it again, or fails it, per
     # kv_load_failure_policy.
     failed_sync_recving: set[str] = field(default_factory=set)
+    # Per request, per KV cache group, the blocks this load attempted and
+    # which of those succeeded. Report a request here instead of choosing
+    # rewind vs recompute, and instead of `failed_recving` / flat
+    # `invalid_block_ids`, when the connector can name the attempted blocks.
+    kv_load_results: dict[str, tuple[KVLoadGroupTransfer, ...]] = field(
+        default_factory=dict
+    )
 
 
 class SupportsHMA(ABC):
@@ -567,6 +574,10 @@ class KVConnectorBase_V1(ABC):
               block IDs must appear here no later than that same pass.
             - Sync loading: failed blocks should be reported in the forward
               pass in which they are detected.
+            - Block IDs are unique only within one KV cache group. Prefer
+              `KVConnectorTransferResults.kv_load_results`, which names the
+              request and the attempted blocks in each group. Core then
+              decides rewind vs recompute from each group's layout.
 
         """
         return set()

@@ -702,6 +702,7 @@ class RequestRunner:
                 token_id=token_id or 0,
                 kv_connector_worker_meta=worker_meta,
                 failed_recving=transfer_results.failed_recving,
+                kv_load_results=transfer_results.kv_load_results,
             )
 
             prev_token_id = token_id

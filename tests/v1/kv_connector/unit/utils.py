@@ -490,6 +490,7 @@ def create_model_runner_output(
     kv_connector_worker_meta: KVConnectorWorkerMetadata | None = None,
     failed_recving: set[str] | None = None,
     failed_sync_recving: set[str] | None = None,
+    kv_load_results: dict | None = None,
 ) -> ModelRunnerOutput:
     """Make dummy model runner output for testing."""
     # Make request data.
@@ -508,6 +509,7 @@ def create_model_runner_output(
             and kv_connector_worker_meta is None
             and failed_recving is None
             and failed_sync_recving is None
+            and kv_load_results is None
         )
         else KVConnectorOutput(
             finished_sending=finished_sending,
@@ -516,6 +518,7 @@ def create_model_runner_output(
             kv_connector_worker_meta=kv_connector_worker_meta,
             failed_recving=failed_recving or set(),
             failed_sync_recving=failed_sync_recving or set(),
+            kv_load_results=kv_load_results or {},
         )
     )
 

@@ -7266,10 +7266,10 @@ def test_failed_load_ends_or_reruns_its_request(
 ):
     """A failed load ends or reruns its request, never the engine.
 
-    Its destination blocks hold undefined KV, so the request is reported through
-    failed_recving, which the scheduler handles for any number of KV cache
-    groups. A rerun must not read the offloaded cache again, or a persistent
-    fault would reload the same chunks forever.
+    Its destination blocks hold undefined KV, so the request is reported
+    through per-group load results. Core then chooses rewind or recompute
+    from each group's block table. A rerun must not read the offloaded cache
+    again, or a persistent fault would reload the same chunks forever.
     """
     block_size = 4
     kv_cache_groups = None

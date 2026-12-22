@@ -29,7 +29,12 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.kv_cache_layout import _LAYER_DIM_H, _LAYER_DIM_N
-from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
+from vllm.v1.outputs import (
+    KVConnectorOutput,
+    KVLoadGroupTransfer,
+    ModelRunnerOutput,
+    merge_kv_load_results,
+)
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_checksum.checksum import KVChecksumRecord
@@ -279,6 +284,7 @@ class KVOutputAggregator:
         aggregated_kv_checksums: list[KVChecksumRecord] = []
         combined_kv_cache_events = None
         invalid_block_ids = set[int]()
+        kv_load_results: dict[str, tuple[KVLoadGroupTransfer, ...]] = {}
         mrope_position_deltas: dict[str, int] = {}
         failed_sync_recving = set[str]()
 
@@ -354,6 +360,7 @@ class KVOutputAggregator:
                 combined_kv_cache_events.increment_workers(1)
 
             invalid_block_ids |= kv_output.invalid_block_ids
+            merge_kv_load_results(kv_load_results, kv_output.kv_load_results)
             failed_sync_recving |= kv_output.failed_sync_recving
             self._failed_recving_pending |= kv_output.failed_recving
             # Every rank computes the same deltas for the requests it adds.
@@ -377,6 +384,7 @@ class KVOutputAggregator:
             failed_recving=failed_recving,
             mrope_position_deltas=mrope_position_deltas or None,
             failed_sync_recving=failed_sync_recving,
+            kv_load_results=kv_load_results,
             expected_finished_count=self._expected_finished_count,
             kv_checksums=aggregated_kv_checksums or None,
         )

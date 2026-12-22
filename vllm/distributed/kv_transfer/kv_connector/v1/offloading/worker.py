@@ -17,8 +17,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
 )
-from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheBlockSpan,
@@ -36,6 +34,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
 )
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
+from vllm.v1.outputs import KVLoadGroupTransfer
 
 
 class _StoreJob(NamedTuple):
@@ -50,15 +49,15 @@ class _LoadJob(NamedTuple):
     dst_spec: GPULoadStoreSpec
 
 
-def _supports_block_error_recovery(kv_cache_config: KVCacheConfig) -> bool:
-    """Whether rewinding to failed block ids is safe for every group."""
-    groups = kv_cache_config.kv_cache_groups
-    if len(groups) != 1:
-        return False
-    group = groups[0]
-    if isinstance(group.manager_config.params, SlidingWindowManager.Params):
-        return False
-    return not is_mamba_prefix_caching_group(group)
+def _load_group_transfers(spec: GPULoadStoreSpec) -> tuple[KVLoadGroupTransfer, ...]:
+    block_ids = [int(block_id) for block_id in spec.block_ids]
+    groups: list[KVLoadGroupTransfer] = []
+    start = 0
+    for size in spec.group_sizes:
+        attempted = tuple(block_ids[start : start + size])
+        groups.append(KVLoadGroupTransfer(attempted, ()))
+        start += size
+    return tuple(groups)
 
 
 class OffloadingConnectorWorker:
@@ -89,10 +88,7 @@ class OffloadingConnectorWorker:
 
         # job_id -> the load's request and destination spec.
         self._load_jobs: dict[int, _LoadJob] = {}
-        self._load_error_block_ids: set[int] = set()
-        # Invalid-block recovery needs a single full-attention group.
-        self._block_error_recovery = _supports_block_error_recovery(kv_cache_config)
-        self._failed_recving: set[ReqId] = set()
+        self._kv_load_results: dict[ReqId, tuple[KVLoadGroupTransfer, ...]] = {}
         # Loads rejected at submit time, reported on the next get_finished().
         self._rejected_loads: set[ReqId] = set()
         self._unsubmitted_store_jobs: list[_StoreJob] = []
@@ -349,21 +345,19 @@ class OffloadingConnectorWorker:
         if load.req_id is None:
             # Its request already ran this step on the unloaded KV.
             raise RuntimeError(f"KV offload sync load job {job_id} failed")
-        if self._block_error_recovery:
-            self._load_error_block_ids.update(int(b) for b in load.dst_spec.block_ids)
-        else:
-            self._failed_recving.add(load.req_id)
+        self._kv_load_results[load.req_id] = _load_group_transfers(load.dst_spec)
         return load.req_id
 
-    def take_failed_recving(self) -> set[ReqId]:
-        """Drain the requests whose load failed since the last call."""
-        failed_recving, self._failed_recving = self._failed_recving, set()
-        return failed_recving
-
     def get_block_ids_with_load_errors(self) -> set[int]:
-        """Drain the destination blocks that failed to load."""
-        block_ids, self._load_error_block_ids = self._load_error_block_ids, set()
-        return block_ids
+        """Offloading reports per-group load results instead of flat block ids."""
+        return set()
+
+    def take_kv_load_results(
+        self,
+    ) -> dict[ReqId, tuple[KVLoadGroupTransfer, ...]]:
+        """Drain the per-group load reports collected since the last call."""
+        results, self._kv_load_results = self._kv_load_results, {}
+        return results
 
     def build_connector_worker_meta(self) -> OffloadingWorkerMetadata | None:
         """Return job completions, and readiness under async_init, since the
@@ -383,8 +377,7 @@ class OffloadingConnectorWorker:
     def shutdown(self) -> None:
         self._unsubmitted_store_jobs.clear()
         self._load_jobs.clear()
-        self._load_error_block_ids.clear()
-        self._failed_recving.clear()
+        self._kv_load_results.clear()
         self._connector_worker_meta = OffloadingWorkerMetadata()
         if self.worker is not None:
             self.worker.shutdown()
