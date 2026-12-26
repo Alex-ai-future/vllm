@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import threading
 from collections import defaultdict
 from typing import NamedTuple
 
@@ -102,6 +103,10 @@ class OffloadingConnectorWorker:
         self._connector_worker_meta = OffloadingWorkerMetadata()
         # Under async_init, report readiness once.
         self._report_ready = self.spec.async_init
+        self._submit_lock = threading.Lock()
+        self._async_load_thread: threading.Thread | None = None
+        self._async_load_error: BaseException | None = None
+        self._async_loads_started = False
 
     def _init_worker(self, kv_caches: CanonicalKVCaches) -> None:
         self._kv_caches = kv_caches
@@ -212,6 +217,7 @@ class OffloadingConnectorWorker:
 
     def handle_preemptions(self, kv_connector_metadata: OffloadingConnectorMetadata):
         assert self.worker is not None
+        self._join_async_loads()
         jobs_to_flush = kv_connector_metadata.jobs_to_flush or set()
 
         # Pop the flushed jobs out of store_jobs so they run in this step
@@ -266,24 +272,27 @@ class OffloadingConnectorWorker:
         if not self.worker.submit_store(job.job_id, device_ptrs, job.dst_spec):
             self._connector_worker_meta.mark_completed(job.job_id, success=False)
 
-    def bind_metadata(self, metadata: OffloadingConnectorMetadata) -> None:
-        """Record a compute fence before forward when this step has async loads."""
-        self._compute_fence = None
-        if any(not entry.sync for entry in metadata.load_jobs.values()):
-            assert self.worker is not None
-            self._compute_fence = self.worker.record_compute_fence()
+    def _join_async_loads(self) -> None:
+        thread = self._async_load_thread
+        if thread is not None:
+            thread.join()
+            self._async_load_thread = None
+        if self._async_load_error is not None:
+            error, self._async_load_error = self._async_load_error, None
+            raise error
 
-    def start_kv_transfers(self, metadata: OffloadingConnectorMetadata) -> None:
+    def _submit_loads(
+        self,
+        metadata: OffloadingConnectorMetadata,
+        compute_fence: ComputeFence | None,
+        *,
+        async_only: bool,
+    ) -> None:
         assert self.worker is not None
-        if not metadata.offloading_enabled:
-            assert not metadata.store_jobs and not metadata.load_jobs
-        compute_fence, self._compute_fence = self._compute_fence, None
-        for job in self._unsubmitted_store_jobs:
-            self._submit_store(job)
-        self._unsubmitted_store_jobs.clear()
-
         sync_job_ids: set[int] = set()
         for job_id, entry in metadata.load_jobs.items():
+            if async_only and entry.sync:
+                continue
             assert isinstance(entry.dst_spec, GPULoadStoreSpec)
             load = _LoadJob(None if entry.sync else entry.req_id, entry.dst_spec)
             self._load_jobs[job_id] = load
@@ -304,6 +313,55 @@ class OffloadingConnectorWorker:
             self._rejected_loads.add(self._finish_failed_load(job_id, load))
         if sync_job_ids:
             self.worker.wait(sync_job_ids)
+
+    def bind_metadata(self, metadata: OffloadingConnectorMetadata) -> None:
+        """Record a compute fence before forward when this step has async loads."""
+        self._join_async_loads()
+        self._async_loads_started = False
+        self._compute_fence = None
+        has_async_load = any(not entry.sync for entry in metadata.load_jobs.values())
+        has_sync_load = any(entry.sync for entry in metadata.load_jobs.values())
+        if has_async_load:
+            assert self.worker is not None
+            self._compute_fence = self.worker.record_compute_fence()
+        if has_async_load and not has_sync_load:
+            compute_fence = self._compute_fence
+            self._async_loads_started = True
+            device_index = (
+                torch.accelerator.current_device_index()
+                if torch.cuda.is_available()
+                else None
+            )
+
+            def _run() -> None:
+                try:
+                    if device_index is not None:
+                        torch.accelerator.set_device_index(device_index)
+                    with self._submit_lock:
+                        self._submit_loads(metadata, compute_fence, async_only=True)
+                except BaseException as error:
+                    self._async_load_error = error
+
+            self._async_load_thread = threading.Thread(
+                target=_run, name="kv-opt-load-submit", daemon=True
+            )
+            self._async_load_thread.start()
+
+    def start_kv_transfers(self, metadata: OffloadingConnectorMetadata) -> None:
+        assert self.worker is not None
+        if not metadata.offloading_enabled:
+            assert not metadata.store_jobs and not metadata.load_jobs
+        compute_fence, self._compute_fence = self._compute_fence, None
+        for job in self._unsubmitted_store_jobs:
+            self._submit_store(job)
+        self._unsubmitted_store_jobs.clear()
+
+        if self._async_loads_started:
+            self._join_async_loads()
+            self._async_loads_started = False
+            return
+        with self._submit_lock:
+            self._submit_loads(metadata, compute_fence, async_only=False)
 
     def prepare_store_kv(self, metadata: OffloadingConnectorMetadata):
         for job_id, entry in metadata.store_jobs.items():
@@ -331,6 +389,7 @@ class OffloadingConnectorWorker:
 
         """
         assert self.worker is not None
+        self._join_async_loads()
         finished_recving: set[str] = set(self._rejected_loads)
         self._rejected_loads.clear()
         for transfer_result in self.worker.get_finished():
@@ -404,6 +463,7 @@ class OffloadingConnectorWorker:
         return meta
 
     def shutdown(self) -> None:
+        self._join_async_loads()
         self._unsubmitted_store_jobs.clear()
         self._compute_fence = None
         self._load_jobs.clear()
