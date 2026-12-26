@@ -373,7 +373,6 @@ def test_failed_store_is_dropped_and_still_completes():
 
     assert finished_sending == set()
     assert finished_recving == set()
-    assert worker.take_failed_recving() == set()
     meta = worker.build_connector_worker_meta()
     assert meta is not None
     assert meta.completed_jobs == {11: 1}
@@ -393,8 +392,10 @@ def test_failed_load_fails_its_request():
     _, finished_recving = worker.get_finished(set())
 
     assert finished_recving == {"req"}
-    assert worker.take_failed_recving() == set()
-    assert worker.get_block_ids_with_load_errors() == {0}
+    load_results = worker.take_kv_load_results()
+    assert load_results["req"][0].attempted_block_ids == (0,)
+    assert load_results["req"][0].succeeded_block_ids == ()
+    assert worker.take_kv_load_results() == {}
     assert worker.get_block_ids_with_load_errors() == set()
     meta = worker.build_connector_worker_meta()
     assert meta is not None
@@ -435,8 +436,9 @@ def test_async_load_submit_rejected_fails_its_request():
 
     _, finished_recving = worker.get_finished(set())
     assert finished_recving == {"req"}
-    assert worker.take_failed_recving() == set()
-    assert worker.get_block_ids_with_load_errors() == {0}
+    load_results = worker.take_kv_load_results()
+    assert load_results["req"][0].attempted_block_ids == (0,)
+    assert load_results["req"][0].succeeded_block_ids == ()
     meta = worker.build_connector_worker_meta()
     assert meta is not None
     assert meta.completed_jobs == {15: 1}
@@ -479,15 +481,38 @@ def test_fatal_load_is_terminal():
         worker.get_finished(set())
 
 
-def test_async_load_failure_with_multiple_groups_uses_failed_recving():
+def test_async_load_failure_with_multiple_groups_reports_each_group():
     worker, _ = _make_worker(_kv_cache_config(2))
-    worker.start_kv_transfers(_load_metadata(20))
+    worker._kv_caches = CanonicalKVCaches(
+        tensors=worker._kv_caches.tensors,
+        group_data_refs=[
+            worker._kv_caches.group_data_refs[0],
+            worker._kv_caches.group_data_refs[0],
+        ],
+    )
+    metadata = OffloadingConnectorMetadata(
+        load_jobs={
+            20: TransferJob(
+                req_id="req",
+                src_spec=LoadStoreSpec(),
+                dst_spec=GPULoadStoreSpec(
+                    [3, 4, 8], group_sizes=(2, 1), block_indices=(0, 0)
+                ),
+            )
+        },
+        store_jobs={},
+    )
+    worker.start_kv_transfers(metadata)
     worker.worker.get_finished.return_value = _failed(20)
 
     _, finished_recving = worker.get_finished(set())
 
     assert finished_recving == {"req"}
-    assert worker.take_failed_recving() == {"req"}
+    load_results = worker.take_kv_load_results()
+    assert load_results["req"][0].attempted_block_ids == (3, 4)
+    assert load_results["req"][0].succeeded_block_ids == ()
+    assert load_results["req"][1].attempted_block_ids == (8,)
+    assert load_results["req"][1].succeeded_block_ids == ()
     assert worker.get_block_ids_with_load_errors() == set()
 
 
@@ -1316,36 +1341,6 @@ def test_make_compute_wait_orders_the_compute_stream_after_a_flushed_copy():
 
     finished = worker.get_finished()
     assert [(r.job_id, r.success) for r in finished] == [(1, True)]
-
-
-def test_block_error_recovery_requires_one_full_attention_group():
-    from types import SimpleNamespace
-
-    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
-        _supports_block_error_recovery,
-    )
-    from vllm.v1.core.single_type_kv_cache_manager import (
-        MambaManager,
-        SingleTypeKVCacheManager,
-        SlidingWindowManager,
-    )
-
-    def config(params, count: int = 1):
-        group = SimpleNamespace(
-            manager_config=SimpleNamespace(params=params),
-        )
-        return SimpleNamespace(kv_cache_groups=[group] * count)
-
-    assert _supports_block_error_recovery(config(SingleTypeKVCacheManager.Params()))
-    assert not _supports_block_error_recovery(
-        config(SlidingWindowManager.Params(sliding_window=32))
-    )
-    assert not _supports_block_error_recovery(
-        config(MambaManager.Params(enable_prefix_caching=True))
-    )
-    assert not _supports_block_error_recovery(
-        config(SingleTypeKVCacheManager.Params(), count=2)
-    )
 
 
 def test_register_mamba_cache_block_stride_exceeds_page():

@@ -47,9 +47,13 @@ from vllm.v1.core.encoder_cache_manager import (
 )
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
-from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.kv_cache_utils import KVCacheBlock, is_mamba_group
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+from vllm.v1.core.sched.kv_load_recovery import (
+    load_group_failed_block_ids,
+    request_load_recovery_tokens,
+)
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     GrammarOutput,
@@ -93,7 +97,12 @@ from vllm.v1.metrics.stats import (
     RequestSpecDecodeMetrics,
     SchedulerStats,
 )
-from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
+from vllm.v1.outputs import (
+    DraftTokenIds,
+    KVConnectorOutput,
+    KVLoadGroupTransfer,
+    ModelRunnerOutput,
+)
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.token_buffer import extend_from_slice
@@ -2749,6 +2758,10 @@ class Scheduler(SchedulerInterface):
                 r for r in self._sync_kv_load_blocks if r in num_scheduled_tokens
             ]:
                 del self._sync_kv_load_blocks[req_id]
+        if kv_connector_output and kv_connector_output.kv_load_results:
+            failed_kv_load_req_ids.update(
+                self._handle_kv_load_results(kv_connector_output.kv_load_results)
+            )
         if kv_connector_output and kv_connector_output.invalid_block_ids:
             # These blocks contain externally computed tokens that failed to
             # load. Identify affected requests and adjust their computed token
@@ -4472,6 +4485,128 @@ class Scheduler(SchedulerInterface):
             request.has_failed_kv_load = True
             self._preempt_request(request, timestamp, drop_stale_output=True)
 
+    def _handle_kv_load_results(
+        self, load_results: dict[str, tuple[KVLoadGroupTransfer, ...]]
+    ) -> set[str]:
+        """Recover requests from per-group KV load reports.
+
+        Each group keeps the longest prefix its block table can support.
+        The request uses the most conservative of those positions.
+        """
+        groups = self.kv_cache_config.kv_cache_groups
+        state_dependent = tuple(is_mamba_group(group) for group in groups)
+        recovery_tokens: dict[str, int] = {}
+        failed_by_group: list[set[int]] = [set() for _ in groups]
+        for req_id, load_groups in load_results.items():
+            for group_failed, load_group in zip(failed_by_group, load_groups):
+                group_failed.update(load_group_failed_block_ids(load_group))
+            request = self.requests.get(req_id)
+            if request is None or request.is_finished():
+                continue
+            if request.status not in (
+                RequestStatus.RUNNING,
+                RequestStatus.WAITING_FOR_REMOTE_KVS,
+            ):
+                continue
+            computed = request.num_computed_tokens - (
+                request.num_in_flight_tokens - request.num_stale_output_tokens
+            )
+            tokens = request_load_recovery_tokens(
+                self.kv_cache_manager.get_blocks(req_id).blocks,
+                load_groups,
+                self.kv_cache_manager.group_block_sizes,
+                computed,
+                state_dependent,
+            )
+            if tokens is None:
+                continue
+            recovery_tokens[req_id] = min(tokens, request.num_computed_tokens)
+
+        if not recovery_tokens and not any(failed_by_group):
+            return set()
+
+        for request in self.requests.values():
+            if request.request_id in recovery_tokens or request.is_finished():
+                continue
+            if request.status not in (
+                RequestStatus.RUNNING,
+                RequestStatus.WAITING_FOR_REMOTE_KVS,
+            ):
+                continue
+            if (
+                self.kv_cache_manager.get_block_ids_from_first_of(
+                    request.request_id, failed_by_group
+                )
+                is None
+            ):
+                continue
+            computed = request.num_computed_tokens - (
+                request.num_in_flight_tokens - request.num_stale_output_tokens
+            )
+            tokens = request_load_recovery_tokens(
+                self.kv_cache_manager.get_blocks(request.request_id).blocks,
+                tuple(
+                    KVLoadGroupTransfer(tuple(failed), ()) for failed in failed_by_group
+                ),
+                self.kv_cache_manager.group_block_sizes,
+                computed,
+                state_dependent,
+            )
+            if tokens is not None:
+                recovery_tokens[request.request_id] = min(
+                    tokens, request.num_computed_tokens
+                )
+
+        if not recovery_tokens:
+            return set()
+
+        async_failed: set[str] = set()
+        sync_failed: set[str] = set()
+        for req_id in recovery_tokens:
+            request = self.requests[req_id]
+            if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                async_failed.add(req_id)
+            elif request.status == RequestStatus.RUNNING:
+                sync_failed.add(req_id)
+
+        if sync_failed:
+            blocks_to_evict = [set() for _ in groups]
+            for req_id in sync_failed:
+                suffix = self.kv_cache_manager.get_block_ids_from_token(
+                    req_id, recovery_tokens[req_id]
+                )
+                for group_evict, ids in zip(blocks_to_evict, suffix):
+                    group_evict.update(ids)
+            self.kv_cache_manager.evict_blocks_by_group(blocks_to_evict)
+
+        if not self.recompute_kv_load_failures:
+            failed = async_failed | sync_failed
+            logger.error(
+                "Failing %d request(s) due to KV load failure "
+                "(failure_policy=fail). Request IDs: %s",
+                len(failed),
+                failed,
+            )
+            return failed
+
+        for req_id in async_failed:
+            request = self.requests[req_id]
+            request.num_computed_tokens = recovery_tokens[req_id]
+            self._refresh_queued_workload(request)
+            request.has_failed_kv_load = True
+        self.failed_recving_kv_req_ids |= async_failed
+
+        if sync_failed:
+            for req_id in sync_failed:
+                self.requests[req_id].has_failed_kv_load = True
+            self._restart_after_failed_sync_load(sync_failed)
+
+        logger.warning(
+            "Recovered from KV load failure: %d request(s) rescheduled.",
+            len(async_failed) + len(sync_failed),
+        )
+        return sync_failed
+
     def _handle_invalid_blocks(self, invalid_block_ids: set[int]) -> set[str]:
         """Handle requests affected by invalid KV cache blocks.
 
@@ -4486,9 +4621,10 @@ class Scheduler(SchedulerInterface):
                 "A KV connector reported block-level load failures "
                 "(invalid_block_ids) which is not supported for models "
                 "with multiple KV cache groups. "
-                "Connectors must report failed requests via "
-                "KVConnectorTransferResults.failed_recving (asynchronous "
-                "loads) or failed_sync_recving (synchronous loads) instead."
+                "Connectors must report per-group load results via "
+                "KVConnectorTransferResults.kv_load_results, or failed "
+                "requests via failed_recving (asynchronous loads) or "
+                "failed_sync_recving (synchronous loads)."
             )
 
         should_fail = not self.recompute_kv_load_failures

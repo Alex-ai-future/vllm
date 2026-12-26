@@ -360,6 +360,21 @@ class KVChecksumScheduler:
                     for _, block_ids in pending.blocks.groups.values()
                 )
             }
+        failed_by_group: dict[int, set[int]] = {}
+        for groups in kv_connector_output.kv_load_results.values():
+            for gid, group in enumerate(groups):
+                failed_by_group.setdefault(gid, set()).update(
+                    set(group.attempted_block_ids) - set(group.succeeded_block_ids)
+                )
+        if any(failed_by_group.values()):
+            self._recvs = {
+                req_id: pending
+                for req_id, pending in self._recvs.items()
+                if all(
+                    failed_by_group.get(gid, set()).isdisjoint(block_ids)
+                    for gid, (_, block_ids) in pending.blocks.groups.items()
+                )
+            }
         for req_id in kv_connector_output.finished_recving or ():
             pending = self._recvs.pop(req_id, None)
             if pending is not None and not self._verify(req_id, pending):

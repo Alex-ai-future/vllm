@@ -161,7 +161,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> KVConnectorTransferResults:
         results = super().get_transfer_results(finished_req_ids)
         assert self.connector_worker is not None
-        results.failed_recving = self.connector_worker.take_failed_recving()
+        results.kv_load_results = self.connector_worker.take_kv_load_results()
         return results
 
     def get_block_ids_with_load_errors(self) -> set[int]:
