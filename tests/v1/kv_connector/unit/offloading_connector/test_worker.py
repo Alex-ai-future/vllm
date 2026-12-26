@@ -1610,3 +1610,22 @@ def test_transfer_start_consumes_the_fence():
         ("load", (50, fence, False)),
         ("load", (51, None, False)),
     ]
+
+
+def test_async_load_is_submitted_at_bind_and_not_again_at_start():
+    connector, worker = _make_connector_with_recording_worker()
+
+    connector.bind_connector_metadata(_load_metadata(60))
+    connector.get_finished(set())
+
+    (fence,) = worker.fences
+    assert worker.timeline == [
+        ("fence", fence),
+        ("load", (60, fence, False)),
+    ]
+
+    _start_load_kv(connector)
+    assert worker.timeline == [
+        ("fence", fence),
+        ("load", (60, fence, False)),
+    ]
