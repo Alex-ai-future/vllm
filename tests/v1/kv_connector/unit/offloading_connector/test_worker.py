@@ -363,8 +363,8 @@ def test_bind_submits_loads_and_start_load_kv_does_not():
     worker.submit_deferred_stores.assert_called_once_with()
 
 
-def test_async_load_submit_returns_before_bind_finishes_and_joins_at_get_finished():
-    """Async bind must not wait for submit_load. get_finished joins it."""
+def test_async_load_submit_get_finished_does_not_join():
+    """Async bind must not wait for submit_load. get_finished must not join it."""
     worker, _ = _make_worker(
         KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
     )
@@ -384,12 +384,22 @@ def test_async_load_submit_returns_before_bind_finishes_and_joins_at_get_finishe
     worker.worker.submit_load.assert_called_once()
     worker.worker.get_finished.assert_not_called()
 
+    assert worker.get_finished(set()) == (set(), set())
+    worker.worker.get_finished.assert_not_called()
+
     release.set()
     worker.worker.get_finished.return_value = [
         TransferResult(job_id=11, success=True, transfer_size=64, transfer_time=0.5)
     ]
-    assert worker.get_finished(set()) == (set(), {"req"})
-    worker.worker.get_finished.assert_called_once()
+    deadline = threading.Event()
+    for _ in range(50):
+        finished = worker.get_finished(set())
+        if finished == (set(), {"req"}):
+            break
+        deadline.wait(0.05)
+    else:
+        raise AssertionError("load did not finish after submit completed")
+    worker.worker.get_finished.assert_called()
 
 
 def test_start_load_kv_flushes_stores_when_there_are_no_loads():
