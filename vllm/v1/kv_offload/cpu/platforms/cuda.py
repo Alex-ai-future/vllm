@@ -15,7 +15,7 @@ import torch
 from vllm import _custom_ops as ops
 from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.logger import init_logger
-from vllm.platforms import current_platform
+from vllm.platforms import current_platform, in_wsl
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.v1.kv_offload.cpu.engines.base import CopyEngine
 from vllm.v1.kv_offload.cpu.engines.factory import CopyEngineFactory
@@ -165,6 +165,55 @@ def _host_unregister(ptr: int) -> None:
         logger.warning("cudaHostUnregister failed (code=%d)", result)
 
 
+_CUDA_MEMCPY_DEFAULT = 4
+
+
+@functools.cache
+def _cuda_memcpy_async():
+    lib = _get_cudart().lib
+    lib.cudaMemcpyAsync.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.cudaMemcpyAsync.restype = ctypes.c_int
+    return lib.cudaMemcpyAsync
+
+
+def memcpy_blocks_batch(
+    src_addrs: torch.Tensor,
+    dst_addrs: torch.Tensor,
+    sizes: torch.Tensor,
+    is_src_access_order_any: bool = False,
+) -> None:
+    """Copy each descriptor with cudaMemcpyAsync on the current stream."""
+    del is_src_access_order_any
+    n = src_addrs.numel()
+    if n == 0:
+        return
+    memcpy_async = _cuda_memcpy_async()
+    stream = torch.cuda.current_stream().cuda_stream
+    src = src_addrs.numpy()
+    dst = dst_addrs.numpy()
+    nbytes = sizes.numpy()
+    for i in range(n):
+        result = memcpy_async(
+            int(dst[i]), int(src[i]), int(nbytes[i]), _CUDA_MEMCPY_DEFAULT, stream
+        )
+        if result != 0:
+            raise RuntimeError(f"cudaMemcpyAsync failed at index {i} (code={result})")
+
+
+def _dma_copy_fn(host_memory_is_pinned: bool) -> Callable[..., None]:
+    # cuMemcpyBatchAsync works on WSL pageable mmap, but not after
+    # cudaHostRegister. Keep the batch path unless the region is pinned.
+    if host_memory_is_pinned and in_wsl():
+        return memcpy_blocks_batch
+    return ops.swap_blocks_batch
+
+
 class CudaRuntime(DeviceRuntime):
     """Platform services for NVIDIA GPUs."""
 
@@ -182,17 +231,17 @@ class CudaRuntime(DeviceRuntime):
         # Triton. The Triton kernel dereferences CPU pointers on the GPU,
         # which is only valid for pinned host memory.
         if device_to_cpu or not host_memory_is_pinned:
-            return ops.swap_blocks_batch
+            return _dma_copy_fn(host_memory_is_pinned)
         # Fall back to the C++ DMA path where Triton isn't usable.
         if not HAS_TRITON:
-            return ops.swap_blocks_batch
+            return _dma_copy_fn(host_memory_is_pinned)
         # Triton wins only on small, 8-byte-aligned payloads.
         if (
             not page_sizes
             or max(page_sizes) >= THRESHOLD_BYTES
             or any(s % 8 for s in page_sizes)
         ):
-            return ops.swap_blocks_batch
+            return _dma_copy_fn(host_memory_is_pinned)
         chunk = min(triton.next_power_of_2(max(page_sizes)), 8192)
         return functools.partial(swap_blocks_batch, bytes_per_chunk=chunk)
 
