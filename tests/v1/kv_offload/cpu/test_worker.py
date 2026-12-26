@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import ctypes
 import logging
+import mmap
 import random
 import time
 import uuid
@@ -13,6 +15,7 @@ import pytest
 import torch
 
 from vllm import _custom_ops as ops
+from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import set_random_seed
@@ -150,6 +153,38 @@ def test_unpinned_cpu_to_device_uses_dma() -> None:
     )
     assert isinstance(engine, TorchCopyEngine)
     assert engine.config.copy_fn is ops.swap_blocks_batch
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires NVIDIA CUDA")
+def test_wsl_pinned_mmap_copy_roundtrip() -> None:
+    """WSL cudaHostRegister'd mmap faults in cuMemcpyBatchAsync; the selected
+    copy path must still move those pages onto the device."""
+    nbytes = 32 * 1024
+    region = mmap.mmap(-1, nbytes)
+    region[0:4] = b"wsl!"
+    ptr = ctypes.addressof(ctypes.c_char.from_buffer(region))
+    cudart = CudaRTLibrary()
+    if cudart.cudaHostRegister(ptr, nbytes) != 0:
+        pytest.skip("cudaHostRegister is unavailable")
+    try:
+        engine = CudaRuntime().create_copy_engine(
+            device_to_cpu=False,
+            host_memory_is_pinned=True,
+            page_sizes=(nbytes,),
+        )
+        assert isinstance(engine, TorchCopyEngine)
+        dst = torch.zeros(nbytes, dtype=torch.uint8, device="cuda")
+        src_ptrs = torch.tensor([ptr], dtype=torch.int64)
+        dst_ptrs = torch.tensor([dst.data_ptr()], dtype=torch.int64)
+        sizes = torch.tensor([nbytes], dtype=torch.int64)
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            engine.config.copy_fn(src_ptrs, dst_ptrs, sizes, True)
+        stream.synchronize()
+        assert bytes(dst[:4].cpu().tolist()) == b"wsl!"
+    finally:
+        cudart.cudaHostUnregister(ptr)
+        region.close()
 
 
 @pytest.mark.parametrize("confidential", [False, True])

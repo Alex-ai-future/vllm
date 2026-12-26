@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import threading
 from collections import defaultdict
 from typing import NamedTuple
 
@@ -77,6 +78,8 @@ class OffloadingConnectorWorker:
         self._connector_worker_meta = OffloadingWorkerMetadata()
         # Under async_init, report readiness once.
         self._report_ready = self.spec.async_init
+        self._load_submit_thread: threading.Thread | None = None
+        self._load_submit_error: BaseException | None = None
 
     def _init_worker(self, kv_caches: CanonicalKVCaches) -> None:
         self._kv_caches = kv_caches
@@ -187,6 +190,7 @@ class OffloadingConnectorWorker:
 
     def handle_preemptions(self, kv_connector_metadata: OffloadingConnectorMetadata):
         assert self.worker is not None
+        self._join_load_submit()
         jobs_to_flush = kv_connector_metadata.jobs_to_flush or set()
 
         # Pop the flushed jobs out of store_jobs so they run in this step
@@ -238,7 +242,45 @@ class OffloadingConnectorWorker:
             self._submit_store(job)
         self._unsubmitted_store_jobs.clear()
 
+    def _join_load_submit(self) -> None:
+        thread = self._load_submit_thread
+        if thread is not None:
+            thread.join()
+            self._load_submit_thread = None
+        if self._load_submit_error is not None:
+            error, self._load_submit_error = self._load_submit_error, None
+            raise error
+
+    def submit_loads_in_background(self, metadata: OffloadingConnectorMetadata) -> None:
+        """Submit async loads off the bind thread. Sync loads stay inline."""
+        self._join_load_submit()
+        if any(entry.sync for entry in metadata.load_jobs.values()):
+            self.submit_loads(metadata)
+            return
+        device_index = (
+            torch.accelerator.current_device_index()
+            if torch.cuda.is_available()
+            else None
+        )
+
+        def _run() -> None:
+            try:
+                if device_index is not None:
+                    torch.accelerator.set_device_index(device_index)
+                self._submit_loads(metadata)
+            except BaseException as error:
+                self._load_submit_error = error
+
+        self._load_submit_thread = threading.Thread(
+            target=_run, name="kv-load-submit", daemon=True
+        )
+        self._load_submit_thread.start()
+
     def submit_loads(self, metadata: OffloadingConnectorMetadata) -> None:
+        self._join_load_submit()
+        self._submit_loads(metadata)
+
+    def _submit_loads(self, metadata: OffloadingConnectorMetadata) -> None:
         assert self.worker is not None
         sync_job_ids: set[int] = set()
         for job_id, entry in metadata.load_jobs.items():
@@ -292,6 +334,7 @@ class OffloadingConnectorWorker:
 
         """
         assert self.worker is not None
+        self._join_load_submit()
         finished_recving: set[str] = set(self._rejected_loads)
         self._rejected_loads.clear()
         for transfer_result in self.worker.get_finished():
@@ -354,6 +397,7 @@ class OffloadingConnectorWorker:
         return meta
 
     def shutdown(self) -> None:
+        self._join_load_submit()
         self._unsubmitted_store_jobs.clear()
         self._load_jobs.clear()
         self._failed_recving.clear()
