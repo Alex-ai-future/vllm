@@ -159,6 +159,85 @@ def test_collect_finished_decode_states_equal_block_sizes():
 
 
 @pytest.mark.cpu_test
+def test_collect_finished_decode_states_parked_streaming_session_finished():
+    """A parked streaming session closed by its end sentinel still stores the
+    last valid decode checkpoint from the live block table."""
+    block_size = 16
+    config = _hybrid_scheduler_config(
+        attn_block_size=block_size, mamba_block_size=block_size, dcp=1
+    )
+    request = create_request(num_tokens=48, block_size=config.tokens_per_hash)
+    _finish_request(
+        request, computed_tokens=107, tokens_per_hash=config.tokens_per_hash
+    )
+    request.resumable = True
+    request.status = RequestStatus.FINISHED_ABORTED
+    request.streaming_session_finished = True
+    request.num_preemptions = 0
+    mamba_block_idx = 96 // block_size - 1
+    block_ids = ([list(range(10))], [0] * mamba_block_idx + [7])
+
+    states = collect_finished_decode_states(
+        config, _req_status(config, request), block_ids, lambda *_: None
+    )
+    assert states == [(1, 7, 96)]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("resumable", [False, True])
+def test_collect_finished_decode_states_unmarked_abort_returns_empty(resumable: bool):
+    """FINISHED_ABORTED without the parked-session mark stays unstored, including
+    a parked session aborted by the client, shutdown, or pause abort."""
+    block_size = 16
+    config = _hybrid_scheduler_config(
+        attn_block_size=block_size, mamba_block_size=block_size, dcp=1
+    )
+    request = create_request(num_tokens=48, block_size=config.tokens_per_hash)
+    _finish_request(
+        request, computed_tokens=107, tokens_per_hash=config.tokens_per_hash
+    )
+    request.resumable = resumable
+    request.status = RequestStatus.FINISHED_ABORTED
+    request.streaming_session_finished = False
+    mamba_block_idx = 96 // block_size - 1
+    block_ids = ([list(range(10))], [0] * mamba_block_idx + [7])
+
+    assert (
+        collect_finished_decode_states(
+            config, _req_status(config, request), block_ids, lambda *_: None
+        )
+        == []
+    )
+
+
+@pytest.mark.cpu_test
+def test_collect_finished_decode_states_preempted_parked_session_returns_empty():
+    """A preempted parked sentinel is out of scope: collect still returns empty
+    and does not fall back to the live block table."""
+    block_size = 16
+    config = _hybrid_scheduler_config(
+        attn_block_size=block_size, mamba_block_size=block_size, dcp=1
+    )
+    request = create_request(num_tokens=48, block_size=config.tokens_per_hash)
+    _finish_request(
+        request, computed_tokens=107, tokens_per_hash=config.tokens_per_hash
+    )
+    request.resumable = True
+    request.status = RequestStatus.FINISHED_ABORTED
+    request.streaming_session_finished = True
+    request.num_preemptions = 1
+    mamba_block_idx = 96 // block_size - 1
+    block_ids = ([list(range(10))], [0] * mamba_block_idx + [7])
+
+    assert (
+        collect_finished_decode_states(
+            config, _req_status(config, request), block_ids, lambda *_: None
+        )
+        == []
+    )
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize(
     (
         "attn_block_size",

@@ -256,6 +256,8 @@ class Request:
 
         # Used for streaming
         self.resumable = resumable
+        # Set when a parked streaming session is closed by its end sentinel.
+        self.streaming_session_finished = False
         # None entry in the queue means finished.
         self.streaming_queue: deque[StreamingUpdate | None] | None = None
 

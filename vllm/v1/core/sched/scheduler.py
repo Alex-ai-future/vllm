@@ -3553,6 +3553,7 @@ class Scheduler(SchedulerInterface):
                 self._update_request_as_session(existing, update)
             else:
                 # Streaming-input session finished.
+                existing.streaming_session_finished = True
                 self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
         else:
             if request.resumable:
