@@ -39,10 +39,19 @@ def collect_finished_decode_states(
 ) -> list[tuple[int, int, int]]:
     """Select the last decode states, using Core's cache after preemption."""
     request = req_status.req
-    if request.resumable or request.status not in (
-        RequestStatus.FINISHED_STOPPED,
-        RequestStatus.FINISHED_LENGTH_CAPPED,
-        RequestStatus.FINISHED_REPETITION,
+    parked_session_finished = (
+        request.status == RequestStatus.FINISHED_ABORTED
+        and request.streaming_session_finished
+        and request.num_preemptions == 0
+    )
+    if not parked_session_finished and (
+        request.resumable
+        or request.status
+        not in (
+            RequestStatus.FINISHED_STOPPED,
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_REPETITION,
+        )
     ):
         return []
 

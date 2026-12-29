@@ -316,7 +316,28 @@ class TestStreamingScheduler(unittest.TestCase):
 
         # The session should be immediately finished (stream completed)
         assert session.status == RequestStatus.FINISHED_ABORTED
+        assert session.streaming_session_finished
         # The session should be removed from the scheduler
+        assert session.request_id not in scheduler.requests
+
+    def test_parked_streaming_abort_does_not_mark_session_finished(self):
+        """Client abort of a parked session stays FINISHED_ABORTED without the
+        end-sentinel source mark."""
+        scheduler = create_scheduler()
+
+        session = DummyRequest(
+            request_id="session",
+            prompt_token_ids=[1, 2, 3],
+            resumable=True,
+        )
+        scheduler.add_request(session)
+        session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
+        session.num_computed_tokens = len(session.prompt_token_ids)
+
+        scheduler.finish_requests(session.request_id, RequestStatus.FINISHED_ABORTED)
+
+        assert session.status == RequestStatus.FINISHED_ABORTED
+        assert not session.streaming_session_finished
         assert session.request_id not in scheduler.requests
 
     def test_streaming_request_session_update(self):
