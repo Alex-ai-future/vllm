@@ -31,6 +31,7 @@ from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
     KVConnectorOutput,
     ModelRunnerOutput,
+    merge_kv_load_results,
 )
 from vllm.v1.worker.gpu.async_utils import AsyncKVChecksumOutput, KVChecksumCopy
 
@@ -58,6 +59,7 @@ def _merge_transfer_results(dst: KVConnectorOutput, src: KVConnectorOutput) -> N
     dst.failed_recving |= src.failed_recving
     dst.failed_sync_recving |= src.failed_sync_recving
     dst.invalid_block_ids |= src.invalid_block_ids
+    merge_kv_load_results(dst.kv_load_results, src.kv_load_results)
     if src.kv_checksums:
         dst.kv_checksums = (dst.kv_checksums or []) + src.kv_checksums
     if (src_meta := src.kv_connector_worker_meta) is not None:
@@ -404,6 +406,7 @@ class ActiveKVConnector(KVConnector):
             failed_recving=results.failed_recving,
             failed_sync_recving=results.failed_sync_recving,
             invalid_block_ids=self.kv_connector.get_block_ids_with_load_errors(),
+            kv_load_results=results.kv_load_results,
         )
 
     def _hold_transfer_results(

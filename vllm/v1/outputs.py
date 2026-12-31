@@ -244,6 +244,55 @@ class SamplerOutput:
     logprobs_tensors: LogprobsTensors | None
 
 
+@dataclass(frozen=True, slots=True)
+class KVLoadGroupTransfer:
+    """Blocks one KV cache group attempted to load, and which of them succeeded.
+
+    A block missing from `succeeded_block_ids` failed only when it is also in
+    `attempted_block_ids`. Sliding-window skips, local prefix hits, and null
+    slots are omitted from the attempt set.
+    """
+
+    attempted_block_ids: tuple[int, ...] = ()
+    succeeded_block_ids: tuple[int, ...] = ()
+
+
+def merge_kv_load_results(
+    dst: dict[str, tuple[KVLoadGroupTransfer, ...]],
+    src: dict[str, tuple[KVLoadGroupTransfer, ...]],
+) -> None:
+    """Merge per-request load reports. A block succeeds only if every report
+    that attempted it also succeeded it."""
+    for req_id, src_groups in src.items():
+        dst_groups = dst.get(req_id)
+        if dst_groups is None:
+            dst[req_id] = src_groups
+            continue
+        if len(dst_groups) != len(src_groups):
+            dst[req_id] = tuple(
+                KVLoadGroupTransfer(group.attempted_block_ids, ())
+                for group in src_groups
+            )
+            continue
+        merged: list[KVLoadGroupTransfer] = []
+        for left, right in zip(dst_groups, src_groups):
+            attempted = tuple(
+                dict.fromkeys((*left.attempted_block_ids, *right.attempted_block_ids))
+            )
+            left_attempted = set(left.attempted_block_ids)
+            right_attempted = set(right.attempted_block_ids)
+            left_ok = set(left.succeeded_block_ids)
+            right_ok = set(right.succeeded_block_ids)
+            succeeded = tuple(
+                block_id
+                for block_id in attempted
+                if (block_id not in left_attempted or block_id in left_ok)
+                and (block_id not in right_attempted or block_id in right_ok)
+            )
+            merged.append(KVLoadGroupTransfer(attempted, succeeded))
+        dst[req_id] = tuple(merged)
+
+
 @dataclass(slots=True)
 class KVConnectorOutput:
     # [req_ids]
@@ -272,6 +321,12 @@ class KVConnectorOutput:
     expected_finished_count: int = 0
     # KV checksum records produced this step, concatenated across workers.
     kv_checksums: list[KVChecksumRecord] | None = None
+    # Per request, per KV cache group: blocks this load attempted and which
+    # of those succeeded. Core uses each group's block table to choose rewind
+    # or recompute. Empty when the connector still reports `invalid_block_ids`.
+    kv_load_results: dict[str, tuple[KVLoadGroupTransfer, ...]] = field(
+        default_factory=dict
+    )
 
     def is_empty(self):
         return (
@@ -285,6 +340,7 @@ class KVConnectorOutput:
             and not self.kv_connector_worker_meta
             and not self.mrope_position_deltas
             and not self.kv_checksums
+            and not self.kv_load_results
         )
 
 
