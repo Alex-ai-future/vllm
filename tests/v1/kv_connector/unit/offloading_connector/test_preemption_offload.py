@@ -1528,6 +1528,8 @@ def test_reset_during_unreported_sync_load_spills_committed_tail(request_runner)
     assert spill_meta.store_jobs
     assert 32 in cpu_manager.store_positions
     assert handler._last_computed_tokens.get("0") is None
+    # Spill used the pre-restart source blocks; restart cleanup then drops them.
+    assert all(not group.block_ids for group in req_status.group_states)
 
     _complete_step(
         runner.scheduler,
@@ -1600,7 +1602,7 @@ def test_reset_before_sync_load_worker_does_not_publish_empty_tail(request_runne
     assert len(loaded_blocks) * 4 <= stored_tokens
 
 
-def test_async_load_reset_keeps_waiting_request_and_count(request_runner):
+def test_async_load_reset_keeps_waiting_request(request_runner):
     """Budget 0 keeps the async-load path: reset does not preempt the waiter."""
     tokens_per_chunk = 8
     runner = request_runner(
@@ -1641,14 +1643,15 @@ def test_async_load_reset_keeps_waiting_request_and_count(request_runner):
     assert not runner.connector_scheduler._job_statuses[load_job_id].is_sync_load
     assert not delay_meta.store_jobs
     assert cpu_manager.store_positions == [8, 16, 24]
-    assert handler._last_computed_tokens.get("0") == 32
+    # The async load skips the spill; restart cleanup then drops the count.
+    assert handler._last_computed_tokens.get("0") is None
     later_output = runner.scheduler.schedule()
     later_meta = later_output.kv_connector_metadata
     assert isinstance(later_meta, OffloadingConnectorMetadata)
     assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     assert not later_meta.store_jobs
     assert cpu_manager.store_positions == [8, 16, 24]
-    assert handler._last_computed_tokens.get("0") == 32
+    assert handler._last_computed_tokens.get("0") is None
     with pytest.raises(RuntimeError, match="Failed to reset KV cache"):
         runner.scheduler.reset_prefix_cache(reset_running_requests=True)
     assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS

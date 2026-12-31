@@ -58,6 +58,13 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         self._last_computed_tokens.pop(req_id, None)
 
     @override
+    def on_request_restarted(self, req_id: ReqId) -> None:
+        self._last_computed_tokens.pop(req_id, None)
+
+    def spill_pending(self, req_id: ReqId) -> bool:
+        return req_id in self._last_computed_tokens
+
+    @override
     def reset(self) -> None:
         self._last_computed_tokens.clear()
 
@@ -79,14 +86,12 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         finished = scheduler_output.finished_req_ids or ()
 
         for req_id in preempted:
+            computed_tokens = self._last_computed_tokens.pop(req_id, 0)
             if req_id in new_req_ids:
                 # Cache-reset same-step reload; GPU blocks are already replaced.
-                self._last_computed_tokens.pop(req_id, None)
                 continue
-            computed_tokens = self._last_computed_tokens.get(req_id, 0)
             req_status = req_states.get(req_id)
             if req_status is None:
-                self._last_computed_tokens.pop(req_id, None)
                 continue
             if sink.spill_blocked_by_transfers(req_id):
                 logger.debug(
@@ -100,9 +105,9 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
             req = req_status.req
             committed_cap = max(req.num_prompt_tokens, req.num_tokens - 1)
             committed_tokens = min(computed_tokens, committed_cap)
-            if committed_tokens > 0:
-                self._offer_preempted(req_status, committed_tokens, sink)
-            self._last_computed_tokens.pop(req_id, None)
+            if committed_tokens <= 0:
+                continue
+            self._offer_preempted(req_status, committed_tokens, sink)
 
         for req_id, num_sched in scheduler_output.num_scheduled_tokens.items():
             if req_id in finished or (

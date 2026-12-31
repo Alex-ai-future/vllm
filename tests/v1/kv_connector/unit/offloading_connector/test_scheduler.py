@@ -9604,9 +9604,7 @@ def test_pending_transfer_defers_prefix_lookup():
 
     assert matched_tokens is None
     assert is_async is False
-    # Source blocks stay until a later full-table schedule replaces them, so a
-    # pending preemption spill can still read them.
-    assert group_state.block_ids == [1, 2, 3]
+    assert group_state.block_ids == []
     _as_mock(scheduler.manager.lookup).assert_not_called()
 
 

@@ -475,6 +475,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # Requests reported finished via request_finished() awaiting final
         # manager.on_request_finished() once any drain completes.
         self._finished_unfinalized_req_ids: set[ReqId] = set()
+        # Reset can restart a waiting request before this step's preemption
+        # spill. Keep that request's count and source blocks until the spill.
+        self._deferred_preemption_restarts: set[ReqId] = set()
         self._next_req_order: int = 0
 
         # block_id -> pending store job_ids. Used to track jobs that need
@@ -1583,11 +1586,17 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._acquire_step()
 
         req_status = self._req_status[request.request_id]
-        if not req_status.transfer_jobs:
+        req_id = request.request_id
+        spill_pending = self._preemption_spill_pending(req_id)
+        if spill_pending:
+            self._deferred_preemption_restarts.add(req_id)
+        else:
             for group_state in req_status.group_states:
                 group_state.block_ids.clear()
-        for handler in self._store_handlers.values():
-            handler.on_request_restarted(request.request_id)
+        for trigger, handler in self._store_handlers.items():
+            if spill_pending and trigger is StoreTrigger.ON_PREEMPTION:
+                continue
+            handler.on_request_restarted(req_id)
         req_status.admission_pending = True
         req_status.num_offload_hit_tokens = 0
 
@@ -2632,6 +2641,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 sink = _StoreJobSink(self, handler.trigger)
                 handler.build_store_jobs(scheduler_output, self._req_status, sink)
                 store_jobs |= sink.jobs
+        self._finish_deferred_preemption_restarts(scheduler_output)
 
         previous_drains = self._draining_req_ids
         self._draining_req_ids = {
@@ -2701,6 +2711,33 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._manager_results.events_stale = True
         self._manager_results.stats_stale = True
         return meta
+
+    def _preemption_spill_pending(self, req_id: ReqId) -> bool:
+        handler = self._store_handlers.get(StoreTrigger.ON_PREEMPTION)
+        return isinstance(handler, OnPreemptionStoreHandler) and handler.spill_pending(
+            req_id
+        )
+
+    def _finish_deferred_preemption_restarts(
+        self, scheduler_output: SchedulerOutput
+    ) -> None:
+        if not self._deferred_preemption_restarts:
+            return
+        handler = self._store_handlers.get(StoreTrigger.ON_PREEMPTION)
+        scheduled = scheduler_output.num_scheduled_tokens
+        for req_id in self._deferred_preemption_restarts:
+            # A same-step reload already replaced the blocks, and the store
+            # pass recorded this step's count after dropping the old one.
+            if req_id in scheduled:
+                continue
+            if handler is not None:
+                handler.on_request_restarted(req_id)
+            req_status = self._req_status.get(req_id)
+            if req_status is None:
+                continue
+            for group_state in req_status.group_states:
+                group_state.block_ids.clear()
+        self._deferred_preemption_restarts.clear()
 
     def has_pending_push_work(self) -> bool:
         """Whether the engine must keep stepping.
