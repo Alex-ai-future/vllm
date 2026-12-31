@@ -1413,3 +1413,295 @@ def test_preemption_abort_in_flight_cleans_up_fences(request_runner):
     _complete_step(sched, out3, token_id=12, completed_jobs={bg_id: 1})
     assert not conn._block_id_to_pending_jobs
     assert "req1" not in conn._req_status
+
+
+def _step_offload(
+    runner: RequestRunner,
+    token_id: int,
+    *,
+    run_worker: bool = True,
+    update: bool = True,
+):
+    """Schedule one step and optionally run the worker and report output."""
+    scheduler_output = runner.scheduler.schedule()
+    metadata = scheduler_output.kv_connector_metadata
+    assert isinstance(metadata, OffloadingConnectorMetadata)
+    store_jobs = dict(metadata.store_jobs)
+    load_jobs = dict(metadata.load_jobs)
+    worker_meta = None
+    if run_worker:
+        runner.worker_connector.handle_preemptions(metadata)
+        runner.worker_connector.bind_connector_metadata(metadata)
+        runner.worker_connector.start_load_kv(runner._dummy_ctx)
+        runner.offloading_spec.complete_transfers()
+        runner.worker_connector.wait_for_save()
+        runner.worker_connector.get_transfer_results(scheduler_output.finished_req_ids)
+        worker_meta = runner.worker_connector.build_connector_worker_meta()
+        runner.worker_connector.clear_connector_metadata()
+    if update:
+        runner.scheduler.update_from_output(
+            scheduler_output,
+            create_model_runner_output(
+                reqs=runner.scheduler.running,
+                token_id=token_id,
+                kv_connector_worker_meta=worker_meta,
+            ),
+        )
+    return scheduler_output, metadata, store_jobs, load_jobs
+
+
+def _on_preemption_handler(runner: RequestRunner):
+    return next(
+        handler
+        for handler in runner.connector_scheduler._store_handlers.values()
+        if hasattr(handler, "_last_computed_tokens")
+    )
+
+
+def _prepare_unreported_sync_load_tail(
+    request_runner,
+    *,
+    sync_load_budget_bytes: int = 1 << 30,
+    run_worker: bool = True,
+):
+    """Reach a running request whose sync-load step recomputed past 24 tokens.
+
+    The first preemption spills the aligned 24-token prefix. After resume the
+    request decodes to 32 computed tokens without another spill. A GPU prefix
+    reset then forces a sync load of that prefix plus a 9-token tail.
+    """
+    tokens_per_chunk = 8
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=100,
+        async_scheduling=False,
+        blocks_per_chunk=2,
+        extra_config_overrides={
+            "store_trigger": "on_preemption",
+            "sync_load_budget_bytes": sync_load_budget_bytes,
+        },
+    )
+    cpu_manager = _attach_cpu_manager(runner, num_chunks=16)
+    kv_cache_manager = runner.scheduler.kv_cache_manager
+    runner.new_request(token_ids=[1] * (tokens_per_chunk * 2))
+    runner.run(decoded_tokens=[2] * (tokens_per_chunk + 1), expected_stored=())
+    held = occupy_free_blocks(kv_cache_manager)
+    runner.run(
+        decoded_tokens=[],
+        expected_flushed=(),
+        expected_stored=(0, 1, 2, 3, 4, 5),
+    )
+    kv_cache_manager.free_block_ids(held)
+    assert runner.scheduler.reset_prefix_cache()
+    _step_offload(runner, 3)
+    req = runner.scheduler.requests["0"]
+    while req.num_computed_tokens < 32:
+        _step_offload(runner, 4)
+        req = runner.scheduler.requests["0"]
+    assert cpu_manager.store_positions == [8, 16, 24]
+    assert runner.scheduler.reset_prefix_cache(reset_running_requests=True)
+    scheduler_output, metadata, store_jobs, load_jobs = _step_offload(
+        runner, 5, run_worker=run_worker, update=False
+    )
+    return runner, cpu_manager, req, scheduler_output, metadata, store_jobs, load_jobs
+
+
+def test_reset_during_unreported_sync_load_spills_committed_tail(request_runner):
+    """Reset after a sync-load step still spills that step's committed tail."""
+    runner, cpu_manager, req, _, _, _, load_jobs = _prepare_unreported_sync_load_tail(
+        request_runner
+    )
+    ((load_job_id, load_job),) = load_jobs.items()
+    assert load_job.sync is True
+    req_status = runner.connector_scheduler._req_status["0"]
+    assert req_status.transfer_jobs == {load_job_id}
+    handler = _on_preemption_handler(runner)
+    assert handler._last_computed_tokens["0"] == 33
+
+    assert runner.scheduler.reset_prefix_cache(reset_running_requests=True)
+    assert req.status == RequestStatus.PREEMPTED
+    spill_output = runner.scheduler.schedule()
+    spill_meta = spill_output.kv_connector_metadata
+    assert isinstance(spill_meta, OffloadingConnectorMetadata)
+    assert spill_output.preempted_req_ids == {"0"}
+    assert spill_output.num_scheduled_tokens == {}
+    assert spill_meta.store_jobs
+    assert 32 in cpu_manager.store_positions
+    assert handler._last_computed_tokens.get("0") is None
+
+    _complete_step(
+        runner.scheduler,
+        spill_output,
+        token_id=6,
+        completed_jobs={job_id: 1 for job_id in (*spill_meta.store_jobs, load_job_id)},
+    )
+    assert runner.scheduler.reset_prefix_cache()
+    resume_output = runner.scheduler.schedule()
+    resume_meta = resume_output.kv_connector_metadata
+    assert isinstance(resume_meta, OffloadingConnectorMetadata)
+    assert resume_meta.load_jobs
+    loaded_blocks = []
+    for load in resume_meta.load_jobs.values():
+        assert isinstance(load.dst_spec, GPULoadStoreSpec)
+        loaded_blocks.extend(load.dst_spec.block_ids.tolist())
+    # 32 committed tokens at block_size 4.
+    assert len(loaded_blocks) == 8
+
+
+def test_reset_before_sync_load_worker_does_not_publish_empty_tail(request_runner):
+    """A reset before the sync-load worker must not store unwritten GPU slots."""
+    runner, cpu_manager, req, sync_output, _, _, load_jobs = (
+        _prepare_unreported_sync_load_tail(request_runner, run_worker=False)
+    )
+    assert load_jobs
+    assert runner.scheduler.reset_prefix_cache(reset_running_requests=True)
+    assert req.status == RequestStatus.PREEMPTED
+    spill_output = runner.scheduler.schedule()
+    spill_meta = spill_output.kv_connector_metadata
+    assert isinstance(spill_meta, OffloadingConnectorMetadata)
+    assert spill_output.preempted_req_ids == {"0"}
+    # Workers run in order: finish the sync-load step before the spill copy.
+    runner.worker_connector.handle_preemptions(sync_output.kv_connector_metadata)
+    runner.worker_connector.bind_connector_metadata(sync_output.kv_connector_metadata)
+    runner.worker_connector.start_load_kv(runner._dummy_ctx)
+    runner.offloading_spec.complete_transfers()
+    runner.worker_connector.wait_for_save()
+    runner.worker_connector.get_transfer_results(sync_output.finished_req_ids)
+    runner.worker_connector.clear_connector_metadata()
+    if spill_meta.store_jobs:
+        runner.worker_connector.handle_preemptions(spill_meta)
+        runner.worker_connector.bind_connector_metadata(spill_meta)
+        runner.worker_connector.start_load_kv(runner._dummy_ctx)
+        runner.offloading_spec.complete_transfers()
+        runner.worker_connector.wait_for_save()
+        runner.worker_connector.get_transfer_results(spill_output.finished_req_ids)
+        runner.worker_connector.clear_connector_metadata()
+    # The committed horizon stops at the last confirmed token. A 32-token
+    # store is valid only after the earlier sync-load step has run.
+    assert cpu_manager.store_positions[:3] == [8, 16, 24]
+    assert max(cpu_manager.store_positions) <= 32
+    completed_jobs = {job_id: 1 for job_id in (*spill_meta.store_jobs, *load_jobs)}
+    _complete_step(
+        runner.scheduler,
+        spill_output,
+        token_id=6,
+        completed_jobs=completed_jobs,
+    )
+    assert runner.scheduler.reset_prefix_cache()
+    resume_output = runner.scheduler.schedule()
+    resume_meta = resume_output.kv_connector_metadata
+    assert isinstance(resume_meta, OffloadingConnectorMetadata)
+    loaded_blocks = []
+    for load in resume_meta.load_jobs.values():
+        assert isinstance(load.dst_spec, GPULoadStoreSpec)
+        loaded_blocks.extend(load.dst_spec.block_ids.tolist())
+    stored_tokens = max(cpu_manager.store_positions)
+    # Recovery can reload only the spilled prefix, never an unpublished tail.
+    assert len(loaded_blocks) * 4 <= stored_tokens
+
+
+def test_async_load_reset_keeps_waiting_request_and_count(request_runner):
+    """Budget 0 keeps the async-load path: reset does not preempt the waiter."""
+    tokens_per_chunk = 8
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=100,
+        async_scheduling=False,
+        blocks_per_chunk=2,
+        extra_config_overrides={
+            "store_trigger": "on_preemption",
+            "sync_load_budget_bytes": 0,
+        },
+    )
+    cpu_manager = _attach_cpu_manager(runner, num_chunks=16)
+    kv_cache_manager = runner.scheduler.kv_cache_manager
+    runner.new_request(token_ids=[1] * (tokens_per_chunk * 2))
+    runner.run(decoded_tokens=[2] * (tokens_per_chunk + 1), expected_stored=())
+    held = occupy_free_blocks(kv_cache_manager)
+    runner.run(
+        decoded_tokens=[],
+        expected_flushed=(),
+        expected_stored=(0, 1, 2, 3, 4, 5),
+    )
+    kv_cache_manager.free_block_ids(held)
+    assert runner.scheduler.reset_prefix_cache()
+    runner.run(decoded_tokens=[3], expected_loaded=(0, 1, 2, 3, 4, 5))
+    req = runner.scheduler.requests["0"]
+    while req.num_computed_tokens < 32:
+        _step_offload(runner, 4)
+        req = runner.scheduler.requests["0"]
+    handler = _on_preemption_handler(runner)
+    assert runner.scheduler.reset_prefix_cache(reset_running_requests=True)
+    delay_output = runner.scheduler.schedule()
+    delay_meta = delay_output.kv_connector_metadata
+    assert isinstance(delay_meta, OffloadingConnectorMetadata)
+    assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert delay_meta.load_jobs
+    (load_job_id,) = delay_meta.load_jobs
+    assert not runner.connector_scheduler._job_statuses[load_job_id].is_sync_load
+    assert not delay_meta.store_jobs
+    assert cpu_manager.store_positions == [8, 16, 24]
+    assert handler._last_computed_tokens.get("0") == 32
+    later_output = runner.scheduler.schedule()
+    later_meta = later_output.kv_connector_metadata
+    assert isinstance(later_meta, OffloadingConnectorMetadata)
+    assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert not later_meta.store_jobs
+    assert cpu_manager.store_positions == [8, 16, 24]
+    assert handler._last_computed_tokens.get("0") == 32
+    with pytest.raises(RuntimeError, match="Failed to reset KV cache"):
+        runner.scheduler.reset_prefix_cache(reset_running_requests=True)
+    assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+
+def test_same_step_reload_after_reported_sync_load_skips_spill(request_runner):
+    """Once the sync load is reported, reset reloads in the same step and skips."""
+    runner, cpu_manager, req, sync_output, _, _, load_jobs = (
+        _prepare_unreported_sync_load_tail(request_runner)
+    )
+    (load_job_id,) = load_jobs
+    _complete_step(
+        runner.scheduler,
+        sync_output,
+        token_id=5,
+        completed_jobs={load_job_id: 1},
+    )
+    assert req.status == RequestStatus.RUNNING
+    handler = _on_preemption_handler(runner)
+    assert runner.scheduler.reset_prefix_cache(reset_running_requests=True)
+    reload_output = runner.scheduler.schedule()
+    reload_meta = reload_output.kv_connector_metadata
+    assert isinstance(reload_meta, OffloadingConnectorMetadata)
+    assert "0" in reload_output.num_scheduled_tokens
+    assert "0" in {new_req.req_id for new_req in reload_output.scheduled_new_reqs}
+    assert not reload_meta.store_jobs
+    assert cpu_manager.store_positions == [8, 16, 24]
+    # Same-step reload drops the pre-restart count, then records this step.
+    recorded = handler._last_computed_tokens.get("0")
+    assert recorded is not None
+    assert recorded != 33
+
+
+def test_memory_preemption_still_spills_with_sync_loads_enabled(request_runner):
+    """Ordinary memory preemption still spills; reset is not required."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=100,
+        async_scheduling=False,
+        blocks_per_chunk=2,
+        extra_config_overrides={
+            "store_trigger": "on_preemption",
+            "sync_load_budget_bytes": 1 << 30,
+        },
+    )
+    cpu_manager = _attach_cpu_manager(runner, num_chunks=16)
+    runner.new_request(token_ids=[1] * 16)
+    runner.run(decoded_tokens=[2] * 9, expected_stored=())
+    held = occupy_free_blocks(runner.scheduler.kv_cache_manager)
+    runner.run(
+        decoded_tokens=[],
+        expected_flushed=(),
+        expected_stored=(0, 1, 2, 3, 4, 5),
+    )
+    assert cpu_manager.store_positions == [8, 16, 24]
+    runner.scheduler.kv_cache_manager.free_block_ids(held)

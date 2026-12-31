@@ -296,6 +296,16 @@ class _StoreJobSink:
     def write_candidate_block_ids(self) -> AbstractSet[int]:
         return self._scheduler._current_batch_write_candidate_block_ids
 
+    def spill_blocked_by_transfers(self, req_id: ReqId) -> bool:
+        req_status = self._scheduler._req_status.get(req_id)
+        if req_status is None:
+            return False
+        for job_id in req_status.transfer_jobs:
+            job = self._scheduler._job_statuses[job_id]
+            if job.is_store or not job.is_sync_load:
+                return True
+        return False
+
     def record_allocation_failure(self) -> None:
         self._scheduler._connector_stats.increase_counter(
             _ConnectorMetricName.ALLOCATION_FAILURE
@@ -1573,8 +1583,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._acquire_step()
 
         req_status = self._req_status[request.request_id]
-        for group_state in req_status.group_states:
-            group_state.block_ids.clear()
+        if not req_status.transfer_jobs:
+            for group_state in req_status.group_states:
+                group_state.block_ids.clear()
         for handler in self._store_handlers.values():
             handler.on_request_restarted(request.request_id)
         req_status.admission_pending = True
