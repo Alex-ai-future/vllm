@@ -61,6 +61,9 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
     def on_request_restarted(self, req_id: ReqId) -> None:
         self._last_computed_tokens.pop(req_id, None)
 
+    def spill_pending(self, req_id: ReqId) -> bool:
+        return req_id in self._last_computed_tokens
+
     @override
     def reset(self) -> None:
         self._last_computed_tokens.clear()
@@ -98,12 +101,11 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
             req_status = req_states.get(req_id)
             if req_status is None:
                 continue
-            if req_status.transfer_jobs:
+            if sink.spill_blocked_by_transfers(req_id):
                 logger.debug(
-                    "Request %s: skipping preemption spill while %d "
-                    "transfer job(s) are in flight",
+                    "Request %s: skipping preemption spill while a store "
+                    "or async load is in flight",
                     req_id,
-                    len(req_status.transfer_jobs),
                 )
                 continue
             # Bound to the committed KV horizon so rejected speculative drafts

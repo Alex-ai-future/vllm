@@ -79,6 +79,10 @@ class StoreJobSink(Protocol):
         """
         ...
 
+    def spill_blocked_by_transfers(self, req_id: ReqId) -> bool:
+        """Whether a store or unfinished async load still owns this request."""
+        ...
+
     def record_allocation_failure(self) -> None:
         """Count a store attempt whose keys are not offered again."""
         ...
